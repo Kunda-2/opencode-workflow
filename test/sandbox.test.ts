@@ -7,6 +7,8 @@ function host(overrides: Partial<WorkflowHost> = {}): WorkflowHost & { lines: st
     lines,
     agent: async (prompt) => ({ sessionID: "ses_test", agent: "build", text: `reply:${prompt}`, tokens: { input: 0, output: 0 }, cost: 0 }),
     run: async () => ({ code: 0, stdout: "", stderr: "" }),
+    plan: () => {},
+    stage: async (id) => ({ sessionID: `ses_${id}`, agent: "build", text: id, tokens: { input: 0, output: 0 }, cost: 0 }),
     log: (line) => lines.push(line),
     ...overrides,
   }

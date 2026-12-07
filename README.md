@@ -3,8 +3,9 @@
 Scriptable multi-agent workflows for [OpenCode](https://opencode.ai) V2 — the closest thing OpenCode has
 to a workflow engine: one tool, one JavaScript script, real subagent sessions behind it.
 
-The model (or you, via `/workflow`) writes a script that fans work out to agents, gates on commands,
-and reports a result. The plugin runs the script and returns the report to the calling session.
+The model (or you, via `/workflow`) writes a script that declares a plan, fans work out to agents, gates
+on commands, and reports a result. The plugin asks you for models and concurrency first, shows the plan
+as a flow diagram, and posts progress into the session while it runs.
 
 ## Install
 
@@ -24,46 +25,56 @@ Then add the directory to `~/.config/opencode/opencode.jsonc`:
 
 Config reloads live; no restart needed. Verify with any session: the model should see a `workflow` tool.
 
-## Use
+## What happens on a run
 
-Ask for a workflow, or run `/workflow <request>`. The agent then calls:
+1. **Ask first.** A form asks for the default subagent model (picked from your enabled models, free text
+   allowed), the max concurrency (1–16), and optional per-role models. The answer is remembered as the
+   next run's defaults. `ask:false` skips it.
+2. **Show the plan.** `plan([...])` in the script is rendered as an indented flow and a Mermaid
+   `flowchart TD`, posted to the session as a synthetic message.
+3. **Publish progress.** Every stage transition posts a status table (`✓ done / ▶ running / · pending`,
+   duration, output tokens, errors) to the session and updates the tool progress line.
+4. **Report.** The tool returns the plan, the final status table and `report(value)` to the model.
 
-```js
-workflow({ name: "review", script: `...` })
-```
-
-### Script API
+## Script API
 
 The script body is an async function. Everything below is available inside it:
 
 | Call | Returns | Notes |
 | --- | --- | --- |
-| `await agent(prompt, { agent, model, title, keep })` | `{ sessionID, agent, text, tokens, cost }` | Creates a real session, sends the prompt, waits for idle, returns the last assistant text. `agent` defaults to the plugin `agent` option (`build`); `model` is `"provider/model"` with optional `#variant`. |
-| `await parallel(items, fn, { concurrency })` | results in input order | Capped fan-out, default 4. A failure stops new items from starting. |
+| `plan([{ id, agent?, role?, model?, deps? }])` | — | Declares every stage up front; required before `stage()`. `deps` order the flow. |
+| `await stage(id, prompt, { agent?, model?, role?, title?, keep? })` | `{ sessionID, agent, text, tokens, cost }` | Runs one declared stage: creates a real session, sends the prompt, waits for idle, returns the last assistant text. Dependencies must be finished first. |
+| `await agent(prompt, {...})` | same | Ad-hoc session not in the plan (no diagram entry, no progress row). |
+| `await parallel(items, fn, { concurrency })` | results in input order | Capped fan-out, default from the user's answer. A failure stops new items from starting. |
 | `await run(command, { cwd, timeoutMs, allowFailure })` | `{ code, stdout, stderr }` | Runs through the user's `shell` permission rules. Throws on non-zero exit unless `allowFailure`. |
 | `report(value)` / `return value` | workflow result | Printed as JSON back to the caller. |
 | `log(...)` / `console.log(...)` | — | Streamed as tool progress, last 15 lines echoed in the result. |
 | `sleep(ms)` | — | |
 
-### Example: plan, fan out, gate, report
+Model resolution per call: explicit `model` → `role` (from the user's form answer) → the user's default
+model → the agent's own default. The default agent is `build` unless the plugin option says otherwise.
+
+### Example: plan, fan out, report
 
 ```js
-const plan = await agent(
-  "List the source files changed on this branch and split them into review groups. Reply with a JSON array of {group, files}.",
-)
-const groups = JSON.parse(plan.text.match(/\[[\s\S]*\]/)[0]).slice(0, 4)
+plan([
+  { id: "plan", agent: "build" },
+  { id: "review:a", role: "review", deps: ["plan"] },
+  { id: "review:b", role: "review", deps: ["plan"] },
+  { id: "tests", deps: ["plan"] },
+  { id: "synth", agent: "build", deps: ["review:a", "review:b", "tests"] },
+])
 
-const reviews = await parallel(
-  groups,
-  (group) => agent(`Review these files for bugs: ${group.files.join(", ")}. Report findings with file:line.`),
-  { concurrency: 2 },
-)
+const planOut = await stage("plan", "List the files changed on this branch and split them into two review groups. Reply as JSON.")
+const groups = JSON.parse(planOut.text.match(/\[[\s\S]*\]/)[0]).slice(0, 2)
 
-const test = await run("bun test", { allowFailure: true })
+const reviews = await parallel(["review:a", "review:b"], (id, i) =>
+  stage(id, `Review these files for bugs: ${groups[i].files.join(", ")}`),
+)
+const tests = await run("bun test", { allowFailure: true })
 
 report({
-  groups: groups.length,
-  tests: test.code === 0 ? "pass" : "fail",
+  tests: tests.code === 0 ? "pass" : "fail",
   findings: reviews.map((review) => review.text),
 })
 ```
@@ -76,11 +87,14 @@ report({
     {
       "package": "/home/you/.config/opencode/plugins/opencode-workflow",
       "options": {
-        "agent": "build",        // default agent for agent()
-        "keepSessions": false,   // keep subagent sessions after a successful run
+        "agent": "build",         // default agent
+        "ask": true,              // false skips the model/concurrency form
+        "progressMessages": true, // false stops synthetic progress messages
+        "keepSessions": false,    // keep subagent sessions after a successful run
         "shellTimeoutMs": 120000,
-        "maxAgents": 32,         // hard cap per workflow run
-        "maxCommands": 200
+        "maxAgents": 32,          // hard cap per workflow run
+        "maxCommands": 200,
+        "roles": { "review": "provider/model" } // pre-seeded role defaults
       }
     }
   ]
@@ -89,22 +103,24 @@ report({
 
 ## Behaviour
 
-- Each `agent()` call is a **root session** at the caller's directory, not a child session: no
+- Each stage/agent call is a **root session** at the caller's directory, not a child session: no
   `<background-result>` wakeups, the workflow collects the result itself.
-- Successful sub-sessions are removed unless `keep: true` (per call) or `keepSessions` (plugin option).
-  A failed call keeps its session and includes the session ID in the error, so the run can be inspected.
+- Successful sessions are removed unless `keep: true` (per call) or `keepSessions`. A failed call keeps
+  its session and includes the session ID in the error, so the run can be inspected.
 - Agent and shell calls go through `permission.assert` with the `subagent` and `shell` actions, so your
   permission rules and approvals apply.
-- The tool blocks until the workflow finishes. Long workflows hold the calling turn.
+- The tool blocks until the workflow finishes. Long workflows hold the calling turn; progress is visible
+  in the session while it runs.
 
 ## Limits
 
 - The vm context keeps `process`, `require` and `import` out, but `node:vm` is **not a security boundary**.
   Treat scripts as trusted code (they are written by the agent you are already trusting).
-- No persistence or resume: a killed session kills the run. No background runs.
+- No persistence or resume: a killed session kills the run. Progress lives in the session timeline and in
+  the tool progress line; there is no status file to poll from another process.
 - No shell-free file access; use `run()`.
-- Retries, typed results and planner-reviewer loops are the script's job, not the plugin's.
-- No native graph/JSON format — the script *is* the workflow definition.
+- Retries and typed results are the script's job, not the plugin's.
+- No graph/JSON definition format — the script *is* the workflow definition.
 
 ## Test
 
@@ -112,5 +128,6 @@ report({
 bun test
 ```
 
-Covers the sandbox alone (report/return, ordered parallel with a concurrency cap, error propagation,
-absent host globals, script timeout). The OpenCode session machinery is exercised by a first real run.
+Covers the sandbox (report/return, ordered parallel with a concurrency cap, error propagation, absent host
+globals, script timeout), the plan/flow/Mermaid renderers, the stage state machine against a fake context,
+and the ask-form parsing. The OpenCode session machinery is exercised by a first real run.

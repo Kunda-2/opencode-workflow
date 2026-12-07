@@ -1,8 +1,10 @@
 import vm from "node:vm"
+import type { StageSpec } from "./diagram"
 
 export interface AgentOptions {
   agent?: string
   model?: string
+  role?: string
   title?: string
   keep?: boolean
 }
@@ -30,6 +32,8 @@ export interface RunResult {
 export interface WorkflowHost {
   agent(prompt: string, options?: AgentOptions): Promise<AgentResult>
   run(command: string, options?: RunOptions): Promise<RunResult>
+  plan(stages: StageSpec[]): void
+  stage(id: string, prompt: string, options?: AgentOptions): Promise<AgentResult>
   log(line: string): void
 }
 
@@ -47,7 +51,7 @@ const MAX_LOGS = 200
 export async function runWorkflowScript(
   script: string,
   host: WorkflowHost,
-  options: { filename?: string; timeoutMs?: number } = {},
+  options: { filename?: string; timeoutMs?: number; concurrency?: number } = {},
 ): Promise<ScriptResult> {
   const started = Date.now()
   const logs: string[] = []
@@ -65,13 +69,15 @@ export async function runWorkflowScript(
   const sandbox: Record<string, unknown> = {
     agent: host.agent,
     run: host.run,
+    plan: host.plan,
+    stage: host.stage,
     log: record,
     report: (value: unknown) => {
       reportValue = value
       reported = true
     },
     sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0))),
-    parallel: makeParallel(),
+    parallel: makeParallel(options.concurrency ?? 4),
     console: { log: record, info: record, warn: record, error: record, debug: record },
     JSON,
     Math,
@@ -115,14 +121,14 @@ function safeStringify(value: unknown): string {
  * Ordered fan-out with a concurrency cap. A failure stops new items from
  * starting; already-running calls finish before the error surfaces.
  */
-function makeParallel() {
+function makeParallel(defaultLimit: number) {
   return async function parallel<T, R>(
     items: Iterable<T>,
     fn: (item: T, index: number) => Promise<R>,
     options: { concurrency?: number } = {},
   ): Promise<R[]> {
     const list = Array.from(items)
-    const limit = Math.max(1, Math.floor(Number(options.concurrency) || 4))
+    const limit = Math.max(1, Math.floor(Number(options.concurrency) || defaultLimit))
     const results = new Array<R>(list.length)
     let cursor = 0
     let failed = false

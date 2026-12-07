@@ -1,0 +1,116 @@
+export interface StageSpec {
+  id: string
+  agent?: string
+  role?: string
+  model?: string
+  deps?: string[]
+}
+
+export type StageStatus = "pending" | "running" | "done" | "failed"
+
+export interface StageState extends StageSpec {
+  status: StageStatus
+  durationMs?: number
+  tokens?: { input: number; output: number }
+  cost?: number
+  error?: string
+}
+
+/** Validates declared stages and returns them in declaration order. */
+export function normalizeStages(specs: StageSpec[]): StageSpec[] {
+  if (!Array.isArray(specs) || specs.length === 0) throw new Error("plan(): pass a non-empty array of stages")
+  const seen = new Set<string>()
+  for (const spec of specs) {
+    if (!spec || typeof spec.id !== "string" || spec.id.trim() === "") throw new Error("plan(): every stage needs a non-empty id")
+    if (seen.has(spec.id)) throw new Error(`plan(): duplicate stage id "${spec.id}"`)
+    seen.add(spec.id)
+  }
+  for (const spec of specs) {
+    for (const dep of spec.deps ?? []) {
+      if (!seen.has(dep)) throw new Error(`plan(): stage "${spec.id}" depends on unknown stage "${dep}"`)
+      if (dep === spec.id) throw new Error(`plan(): stage "${spec.id}" depends on itself`)
+    }
+  }
+  assertAcyclic(specs)
+  return specs
+}
+
+function assertAcyclic(specs: StageSpec[]) {
+  const byID = new Map(specs.map((spec) => [spec.id, spec]))
+  const visiting = new Set<string>()
+  const done = new Set<string>()
+  const visit = (id: string) => {
+    if (done.has(id)) return
+    if (visiting.has(id)) throw new Error(`plan(): dependency cycle through "${id}"`)
+    visiting.add(id)
+    for (const dep of byID.get(id)?.deps ?? []) visit(dep)
+    visiting.delete(id)
+    done.add(id)
+  }
+  for (const spec of specs) visit(spec.id)
+}
+
+function label(stage: StageSpec | StageState): string {
+  const detail = stage.role ?? stage.model
+  const who = [stage.agent, detail].filter(Boolean).join(" · ")
+  return who ? `${stage.id} (${who})` : stage.id
+}
+
+/** Indented flow: each stage sits under its first dependency, extra deps noted. */
+export function renderFlow(stages: StageState[]): string {
+  const byID = new Map(stages.map((stage) => [stage.id, stage]))
+  const children = new Map<string, StageState[]>()
+  const roots: StageState[] = []
+  for (const stage of stages) {
+    const deps = stage.deps ?? []
+    const parent = deps.find((dep) => byID.has(dep))
+    if (parent) children.set(parent, [...(children.get(parent) ?? []), stage])
+    else roots.push(stage)
+  }
+
+  const line = (stage: StageState) => {
+    const extra = (stage.deps ?? []).slice(1)
+    return label(stage) + (extra.length > 0 ? `  [joins ${extra.join(", ")}]` : "")
+  }
+  const lines: string[] = []
+  const walk = (stage: StageState, prefix: string, branch: string, last: boolean) => {
+    lines.push(`${prefix}${branch}${line(stage)}`)
+    const kids = children.get(stage.id) ?? []
+    const childPrefix = prefix + (branch === "" ? "" : last ? "   " : "│  ")
+    kids.forEach((child, index) => walk(child, childPrefix, index === kids.length - 1 ? "└─ " : "├─ ", index === kids.length - 1))
+  }
+  const rootsLast = roots.length - 1
+  roots.forEach((root, index) => walk(root, "", roots.length > 1 ? (index === rootsLast ? "└─ " : "├─ ") : "", index === rootsLast))
+  return lines.join("\n")
+}
+
+export function renderMermaid(stages: StageState[]): string {
+  const nodes = stages.map((stage, index) => `  n${index}["${label(stage).replaceAll('"', "'")}"]`)
+  const edges = stages.flatMap((stage, index) =>
+    (stage.deps ?? []).map((dep) => {
+      const parent = stages.findIndex((candidate) => candidate.id === dep)
+      return parent >= 0 ? `  n${parent} --> n${index}` : undefined
+    }),
+  )
+  return ["flowchart TD", ...nodes, ...edges.filter(Boolean)].join("\n")
+}
+
+const MARK: Record<StageStatus, string> = { pending: "·", running: "▶", done: "✓", failed: "✗" }
+
+export function renderStatus(stages: StageState[]): string {
+  const done = stages.filter((stage) => stage.status === "done").length
+  const failed = stages.filter((stage) => stage.status === "failed").length
+  const head = `progress ${done + failed}/${stages.length}`
+  const lines = stages.map((stage) => {
+    const bits = [MARK[stage.status], stage.id.padEnd(22), stage.agent ?? ""].filter(Boolean).join(" ")
+    const stats = [
+      stage.status === "done" && stage.durationMs !== undefined ? `${(stage.durationMs / 1000).toFixed(1)}s` : "",
+      stage.tokens && stage.tokens.output > 0 ? `${stage.tokens.output} out-tok` : "",
+      stage.error ? `error: ${stage.error.slice(0, 80)}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ")
+    return `  ${bits}${stats ? `  ${stats}` : ""}`
+  })
+  return [head, ...lines].join("\n")
+}

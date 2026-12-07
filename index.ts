@@ -1,31 +1,53 @@
 import { Plugin } from "@opencode/plugin"
+import { askRunConfig, loadDefaults, parseRoles, type RunConfig } from "./src/ask"
+import { renderFlow, renderMermaid, renderStatus, type StageState } from "./src/diagram"
 import { createHost } from "./src/host"
 import { runWorkflowScript } from "./src/sandbox"
 
 const DESCRIPTION = `Run a multi-agent workflow defined by a JavaScript script.
 
-The script body is an async function. It can call:
-- await agent(prompt, {agent?, model?, title?, keep?}) -> {sessionID, text, tokens, cost}
-- await parallel(items, fn, {concurrency}) -> results in input order
-- await run(command, {cwd?, timeoutMs?, allowFailure?}) -> {code, stdout, stderr}
+Before running, this tool asks the user (via a form) which model the subagents should use, the maximum
+concurrency, and optional per-role models. It then shows the declared plan as a flow diagram, and posts
+progress updates to the session as stages start and finish. Pass ask:false only when the user already
+decided model and concurrency.
+
+The script body is an async function. Declare the whole workflow first so it can be shown, then run it:
+- plan([{ id, agent?, role?, model?, deps?: [id] }])  declares stages; deps order them
+- await stage(id, prompt, { model?, role?, agent? }) -> {sessionID, text, tokens, cost}
+- await parallel(items, fn, { concurrency }) -> results in input order
+- await run(command, { cwd?, timeoutMs?, allowFailure? }) -> { code, stdout, stderr }
+- await agent(prompt, { model?, role? }) for calls that are not stages
 - report(value) or \`return value\` -> the workflow result returned to you
 - log(...), sleep(ms), console.log
 
+Model resolution: { model } > { role } > the user's answer. Roles are "role=provider/model" pairs
+the user sets in the form.
+
 Example:
-const plan = await agent("List the files under src/ and propose a review split. Reply as JSON.")
-const split = JSON.parse(plan.text.match(/\\[[\\s\\S]*\\]/)[0])
-const reviews = await parallel(split, (item) => agent("Review " + item + ". Report findings."), {concurrency: 3})
-report({ plan: plan.text, reviews: reviews.map((r) => r.text) })`
+plan([
+  { id: "plan", agent: "build" },
+  { id: "review:a", role: "review", deps: ["plan"] },
+  { id: "review:b", role: "review", deps: ["plan"] },
+  { id: "synth", agent: "build", deps: ["review:a", "review:b"] },
+])
+const planOut = await stage("plan", "List changed files and split them into two review groups. Reply as JSON.")
+const groups = JSON.parse(planOut.text.match(/\\[[\\s\\S]*\\]/)[0]).slice(0, 2)
+const reviews = await parallel(["review:a", "review:b"], (id, i) => stage(id, "Review " + groups[i].files.join(", ")))
+const summary = await stage("synth", "Merge these findings:\\n" + reviews.map((r) => r.text).join("\\n"))
+report({ plan: planOut.text, summary: summary.text })`
 
 export default Plugin.define({
   id: "workflow",
   async setup(ctx) {
     const options = (ctx.options ?? {}) as Record<string, unknown>
     const defaultAgent = typeof options.agent === "string" ? options.agent : "build"
+    const ask = options.ask !== false
+    const progressMessages = options.progressMessages !== false
     const keepSessions = options.keepSessions === true
     const shellTimeoutMs = numberOption(options.shellTimeoutMs, 120_000)
     const maxAgents = numberOption(options.maxAgents, 32)
     const maxCommands = numberOption(options.maxCommands, 200)
+    const configuredRoles = isRoles(options.roles) ? options.roles : {}
 
     await ctx.tool.transform((editor) => {
       editor.add({
@@ -35,40 +57,100 @@ export default Plugin.define({
         input: {
           type: "object",
           properties: {
-            script: { type: "string", description: "Async function body. Use agent(), parallel(), run(), report()." },
+            script: { type: "string", description: "Async function body. Use plan(), stage(), parallel(), run(), report()." },
             name: { type: "string", description: "Short label for this run, used in titles and progress." },
+            ask: { type: "boolean", description: "Ask the user for model/concurrency/roles first. Default true." },
+            model: { type: "string", description: "Prefill for the default subagent model (provider/model)." },
+            concurrency: { type: "integer", description: "Prefill for max concurrent subagents (1-16)." },
+            roles: { type: "string", description: 'Prefill for per-role models: "review=provider/model, plan=provider/model".' },
           },
           required: ["script"],
           additionalProperties: false,
         },
-        execute: async (input: { script: string; name?: string }, context: any) => {
+        execute: async (input: WorkflowInput, context: any) => {
           const name = input.name?.trim() || "workflow"
+          const seed: Partial<RunConfig> = {
+            model: input.model ?? stringOption(options.model),
+            concurrency: input.concurrency ?? optionalNumber(options.concurrency),
+            roles: { ...configuredRoles, ...parseRoles(input.roles ?? "") },
+          }
+          const defaults = await loadDefaults(ctx as any, seed)
+          const settings =
+            input.ask === false || !ask
+              ? defaults
+              : await askRunConfig(ctx as any, {
+                  sessionID: context.sessionID,
+                  name,
+                  defaults,
+                  signal: context.signal,
+                })
+
+          const post = (text: string) => {
+            if (!progressMessages) return
+            void ctx.session.synthetic({ sessionID: context.sessionID, text }).catch(() => {})
+          }
+
+          const describe = (stages: StageState[]) => {
+            const done = stages.filter((stage) => stage.status === "done").length
+            return `workflow ${name}: ${done}/${stages.length} stages done, ${host.stats.agents} agent(s)`
+          }
+
           const host = createHost(ctx as any, {
             sessionID: context.sessionID,
             defaultAgent,
+            defaultModel: settings.model,
+            roles: settings.roles,
             keepSessions,
             shellTimeoutMs,
             maxAgents,
             maxCommands,
             signal: context.signal,
             onLog: (line: string) => void context.progress?.({ status: line.slice(0, 200) }),
+            onEvent: (event) => {
+              if (event.type === "plan") {
+                post(
+                  [
+                    `workflow ${name} plan — model ${settings.model ?? "(agent default)"}, concurrency ${settings.concurrency}`,
+                    "",
+                    renderFlow(event.stages),
+                    "",
+                    "```mermaid",
+                    renderMermaid(event.stages),
+                    "```",
+                  ].join("\n"),
+                )
+              } else {
+                post(renderStatus(event.stages))
+              }
+              void context.progress?.({ status: describe(event.stages) })
+            },
           })
 
           let result
           try {
-            result = await runWorkflowScript(input.script, host, { filename: `${name}.workflow.js` })
+            result = await runWorkflowScript(input.script, host, {
+              filename: `${name}.workflow.js`,
+              concurrency: settings.concurrency,
+            })
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)
+            if (host.stages.length > 0) post(renderStatus(host.stages))
             throw new Error(
               `${name} failed after ${host.stats.agents} agent(s), ${host.stats.commands} command(s): ${message}`,
             )
           }
 
           const seconds = (result.durationMs / 1000).toFixed(1)
-          const header = `${name}: ok in ${seconds}s, ${host.stats.agents} agent(s), ${host.stats.commands} command(s)`
+          const header =
+            `${name}: ok in ${seconds}s, model ${settings.model ?? "(agent default)"}, ` +
+            `concurrency ${settings.concurrency}, ${host.stats.agents} agent(s), ${host.stats.commands} command(s)`
+          const diagram =
+            host.stages.length > 0
+              ? `\n\nplan:\n${renderFlow(host.stages)}\n\n\`\`\`mermaid\n${renderMermaid(host.stages)}\n\`\`\`\n\nstatus:\n${renderStatus(host.stages)}`
+              : ""
           const report = stringifyReport(result.report)
           const tail = result.logs.length > 0 ? `\n\nlog:\n${result.logs.slice(-15).join("\n")}` : ""
-          return { content: `${header}\n\nreport:\n${report}${tail}` }
+          return { content: `${header}${diagram}\n\nreport:\n${report}${tail}` }
         },
       })
     })
@@ -84,9 +166,11 @@ export default Plugin.define({
             delivery,
             text: [
               "Handle this request as a workflow: call the `workflow` tool once with a script that",
-              "splits the work across agents, runs independent parts with parallel(), gates on",
-              "run() where a command can decide, and reports a result that says what was verified",
-              "and what was not. Check the report before answering.",
+              "declares a plan([...]) of stages first, runs them with stage(), parallel() and run(),",
+              "and reports a result that says what was verified and what was not.",
+              "The tool asks the user for model, concurrency and per-role models before it runs.",
+              "Do not pass model/concurrency unless the user already stated them; check the report",
+              "before answering.",
               "",
               "Request:",
               prompt.text,
@@ -98,9 +182,31 @@ export default Plugin.define({
   },
 })
 
+interface WorkflowInput {
+  script: string
+  name?: string
+  ask?: boolean
+  model?: string
+  concurrency?: number
+  roles?: string
+}
+
 function numberOption(value: unknown, fallback: number): number {
+  const parsed = optionalNumber(value)
+  return parsed ?? fallback
+}
+
+function optionalNumber(value: unknown): number | undefined {
   const parsed = Number(value)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+}
+
+function stringOption(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined
+}
+
+function isRoles(value: unknown): value is Record<string, string> {
+  return typeof value === "object" && value !== null && Object.values(value).every((entry) => typeof entry === "string")
 }
 
 function stringifyReport(value: unknown): string {
