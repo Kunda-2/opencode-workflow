@@ -1,0 +1,109 @@
+/**
+ * Deterministic OpenAI-compatible endpoint for E2E tests.
+ *
+ * Behaviour is decided by the request body:
+ *  - a message containing "STAGE_TASK" -> plain text "CHILD_OUTPUT"
+ *  - a tool result present -> final assistant text "WORKFLOW_FINISHED: ok"
+ *  - otherwise -> a tool call that starts a fixed workflow script
+ *
+ * Every request body is recorded so tests can assert on what each session saw.
+ */
+export interface MockLLM {
+  url: string
+  requests: any[]
+  stop(): void
+}
+
+export function startMockLLM(): MockLLM {
+  const requests: any[] = []
+
+  const server = Bun.serve({
+    port: 0,
+    async fetch(request) {
+      const url = new URL(request.url)
+      if (url.pathname.endsWith("/models")) {
+        return Response.json({ object: "list", data: [{ id: "mock", object: "model" }] })
+      }
+      if (!url.pathname.endsWith("/chat/completions")) return new Response("not found", { status: 404 })
+
+      const body = await request.json()
+      requests.push(body)
+      const userText = lastUserText(body)
+
+      if (userText.includes("STAGE_TASK")) {
+        return sse([chunk({ role: "assistant", content: "CHILD_OUTPUT" }, null), chunk({}, "stop")])
+      }
+      if (hasToolResult(body)) {
+        return sse([chunk({ role: "assistant", content: "WORKFLOW_FINISHED: ok" }, null), chunk({}, "stop")])
+      }
+
+      const parallel = /parallel/i.test(userText)
+      const script = parallel
+        ? [
+            'plan([{ id: "a" }, { id: "b" }])',
+            'const out = await parallel(["a", "b"], (id) => stage(id, "STAGE_TASK " + id))',
+            "report({ texts: out.map((item) => item.text) })",
+          ].join("\n")
+        : [
+            'plan([{ id: "a" }, { id: "b", deps: ["a"] }])',
+            'const one = await stage("a", "STAGE_TASK one")',
+            'const two = await stage("b", "STAGE_TASK two")',
+            "report({ texts: [one.text, two.text] })",
+          ].join("\n")
+
+      const args = JSON.stringify({ script, name: "e2e", ask: false, model: "mock/mock", concurrency: 2 })
+      return sse([
+        chunk(
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ index: 0, id: "call_mock_1", type: "function", function: { name: "workflow", arguments: args } }],
+          },
+          null,
+        ),
+        chunk({}, "tool_calls"),
+      ])
+    },
+  })
+
+  return {
+    url: `http://127.0.0.1:${server.port}/v1`,
+    requests,
+    stop: () => server.stop(true),
+  }
+}
+
+function lastUserText(body: any): string {
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const content = messages[index]?.content
+    if (typeof content === "string") return content
+    if (Array.isArray(content)) return content.map((part: any) => part?.text ?? "").join("\n")
+  }
+  return ""
+}
+
+function hasToolResult(body: any): boolean {
+  return (body?.messages ?? []).some((message: any) => message?.role === "tool")
+}
+
+function chunk(delta: Record<string, unknown>, finish: string | null) {
+  return `data: ${JSON.stringify({
+    id: "chatcmpl-mock",
+    object: "chat.completion.chunk",
+    created: 0,
+    model: "mock",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })}\n\n`
+}
+
+function sse(lines: string[]) {
+  return new Response(lines.join("") + "data: [DONE]\n\n", {
+    headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+  })
+}
+
+if (import.meta.main) {
+  const mock = startMockLLM()
+  console.log(`mock-llm on ${mock.url}`)
+}

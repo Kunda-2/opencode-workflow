@@ -33,8 +33,10 @@ Config reloads live; no restart needed. Verify with any session: the model shoul
    is always explicit. `ask:false` uses the configured defaults instead.
 2. **Show the plan.** `plan([...])` in the script is rendered as an indented flow and a Mermaid
    `flowchart TD`, posted to the session as a synthetic message.
-3. **Publish progress.** Every stage transition posts a status table (`✓ done / ▶ running / · pending`,
-   duration, output tokens, errors) to the session and updates the tool progress line.
+3. **Publish progress.** The plan is posted once, every stage transition updates the tool progress line,
+   and a final status table (`✓ done / ▶ running / · pending`, duration, output tokens, errors) is posted
+   when the run ends. `progressMessages: "all"` posts every transition too — but those messages land in
+   the caller's context as user messages, so the default keeps it to two.
 4. **Report.** The tool returns the plan, the final status table and `report(value)` to the model.
 
 ## Script API
@@ -92,7 +94,7 @@ report({
       "options": {
         "agent": "build",         // default agent
         "ask": true,              // false allows runs without model/concurrency (configured defaults)
-        "progressMessages": true, // false stops synthetic progress messages
+        "progressMessages": "milestones", // "all" | "milestones" | false
         "keepSessions": false,    // keep subagent sessions after a successful run
         "shellTimeoutMs": 120000,  // per run() command
         "agentTimeoutMs": 600000,  // per agent()/stage() call; the session is interrupted
@@ -135,7 +137,17 @@ report({
 bun test
 ```
 
-Covers the sandbox (report/return, ordered parallel with a concurrency cap, error propagation, absent host
-globals, script timeout), the plan/flow/Mermaid renderers, the stage state machine against a fake agent,
-the worker runner (including the timeout that kills a runaway loop), and role parsing. The OpenCode session
-machinery is exercised by a first real run.
+Unit and contract tests cover the sandbox (report/return, ordered parallel with a concurrency cap, error
+propagation, absent host globals, script timeout), the plan/flow/Mermaid renderers, the stage state machine,
+the worker runner (including the timeout that kills a runaway loop), role parsing, and registration against a
+fake plugin context.
+
+`test/e2e/` runs the real `opencode run --standalone` against a deterministic OpenAI-compatible mock
+(`test/e2e/mock-llm.ts`) with a private config and data dir. It asserts:
+
+- a sequential workflow and a `parallel` fan-out both finish with the report in the parent session;
+- each stage session sees only its own task — not the parent prompt, not the sibling result;
+- the parent learns about the stages only through the tool result, and synthetic progress stays within
+  two messages so it cannot flood the caller's context.
+
+Run it with `bun test test/e2e` (needs the `opencode` binary on PATH; it is skipped otherwise).

@@ -40,7 +40,7 @@ export async function register(ctx: any) {
     const options = (ctx.options ?? {}) as Record<string, unknown>
     const defaultAgent = typeof options.agent === "string" ? options.agent : "build"
     const ask = options.ask !== false
-    const progressMessages = options.progressMessages !== false
+    const progressMode = options.progressMessages === 'all' ? 'all' : options.progressMessages === false ? 'off' : 'milestones'
     const keepSessions = options.keepSessions === true
     const shellTimeoutMs = numberOption(options.shellTimeoutMs, 120_000)
     const runTimeoutMs = numberOption(options.runTimeoutMs, 30 * 60_000)
@@ -128,6 +128,10 @@ export async function register(ctx: any) {
               onLog: (line) => void context.progress?.({ status: line.slice(0, 200) }),
               onEvent: (type, next) => {
                 stages = next
+                if (progressMode === "off") {
+                  void context.progress?.({ status: describe() })
+                  return
+                }
                 if (type === "plan") {
                   post(
                     [
@@ -140,7 +144,7 @@ export async function register(ctx: any) {
                       "```",
                     ].join("\n"),
                   )
-                } else {
+                } else if (progressMode === "all") {
                   post(renderStatus(stages))
                 }
                 void context.progress?.({ status: describe() })
