@@ -4,6 +4,7 @@ import { createHost } from "./host"
 import { clearJournal, journalKey, loadJournal, saveJournal } from "./journal"
 import { formatRun } from "./report"
 import { runWorkflow } from "./runner"
+import type { RunSnapshot } from "./rpc"
 const DESCRIPTION = `Run a multi-agent workflow defined by a JavaScript script.
 
 Before calling it, ask the user with the question tool for (1) the default model for subagents,
@@ -50,6 +51,36 @@ export async function register(ctx: any) {
     const maxAgents = numberOption(options.maxAgents, 32)
     const maxCommands = numberOption(options.maxCommands, 200)
     const configuredRoles = isRoles(options.roles) ? options.roles : {}
+
+    // Live run snapshots for the TUI panel. Guarded: an older server without
+    // plugin RPC must not fail the whole plugin.
+    const snapshots = new Map<string, RunSnapshot>()
+    let emitProgress: ((snapshot: RunSnapshot) => void) | undefined
+    try {
+      // dynamic so the tool part stays loadable in tests and older runtimes
+      const { WorkflowRpc } = await import("./rpc")
+      const registration = await ctx.rpc.register(WorkflowRpc, {
+        state: async (input: { sessionID: string }) => ({
+          run: snapshots.get(input.sessionID) ? JSON.stringify(snapshots.get(input.sessionID)) : "",
+        }),
+      })
+      emitProgress = (snapshot: RunSnapshot) => {
+        snapshots.set(snapshot.sessionID, snapshot)
+        try {
+          const emitted = registration.events.emit("progress", {
+            sessionID: snapshot.sessionID,
+            run: JSON.stringify(snapshot),
+          }) as unknown
+          if (emitted && typeof (emitted as Promise<unknown>).catch === "function") {
+            void (emitted as Promise<unknown>).catch(() => {})
+          }
+        } catch {
+          // no listeners or an older runtime: the tool still works
+        }
+      }
+    } catch {
+      // no RPC in this runtime: the tool and progress messages still work
+    }
 
     await ctx.tool.transform((editor) => {
       editor.add({
@@ -144,6 +175,29 @@ export async function register(ctx: any) {
           })
 
           let stages: StageState[] = []
+          const startedAt = Date.now()
+          const snapshot = (status: RunSnapshot["status"]): RunSnapshot => ({
+            sessionID: context.sessionID,
+            name,
+            status,
+            ...(status === "running" ? {} : { finishedAt: Date.now() }),
+            model: settings.model,
+            concurrency: settings.concurrency,
+            startedAt,
+            agents: host.stats.agents,
+            stages: stages.map((stage) => ({
+              id: stage.id,
+              agent: stage.agent,
+              role: stage.role,
+              model: stage.model,
+              status: stage.status,
+              cached: stage.cached,
+              sessionID: stage.sessionID,
+              durationMs: stage.durationMs,
+              tokens: stage.tokens,
+              error: stage.error,
+            })),
+          })
           const describe = () => {
             const done = stages.filter((stage) => stage.status === "done").length
             return `workflow ${name}: ${done}/${stages.length} stages done, ${host.stats.agents} agent(s)`
@@ -167,6 +221,7 @@ export async function register(ctx: any) {
               onLog: (line) => void context.progress?.({ status: line.slice(0, 200) }),
               onEvent: (type, next) => {
                 stages = next
+                emitProgress?.(snapshot("running"))
                 if (progressMode === "off") {
                   void context.progress?.({ status: describe() })
                   return
@@ -190,6 +245,7 @@ export async function register(ctx: any) {
               },
             })
           } catch (error) {
+            emitProgress?.(snapshot("failed"))
             await persist("failed")
             const message = error instanceof Error ? error.message : String(error)
             throw new Error(
@@ -197,6 +253,7 @@ export async function register(ctx: any) {
             )
           }
 
+          emitProgress?.(snapshot("done"))
           // A finished run must not be resumed later with stale stage results.
           await writes
           await clearJournal(ctx.storage, runKey)

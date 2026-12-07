@@ -11,6 +11,7 @@ export type StageStatus = "pending" | "running" | "done" | "failed"
 export interface StageState extends StageSpec {
   status: StageStatus
   cached?: boolean
+  sessionID?: string
   durationMs?: number
   tokens?: { input: number; output: number }
   cost?: number

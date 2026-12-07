@@ -74,6 +74,7 @@ export function createStages(
       current.durationMs = Date.now() - started
       current.tokens = result.tokens
       current.cost = result.cost
+      current.sessionID = result.sessionID
       emit("stage", stages)
       onResult?.(id, result)
       return result

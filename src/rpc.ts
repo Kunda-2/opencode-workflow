@@ -1,0 +1,56 @@
+import { Rpc } from "@opencode/plugin/rpc"
+
+/** Shared contract between the server part and the TUI panel. The run snapshot
+ * travels as a JSON string so the schema stays one field wide. */
+export const WorkflowRpc = Rpc.define({
+  id: "workflow",
+  methods: {
+    state: {
+      input: {
+        type: "object",
+        properties: { sessionID: { type: "string" } },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { run: { type: "string" } },
+        required: ["run"],
+        additionalProperties: false,
+      },
+    },
+  },
+  events: {
+    progress: {
+      schema: {
+        type: "object",
+        properties: { sessionID: { type: "string" }, run: { type: "string" } },
+        required: ["sessionID", "run"],
+        additionalProperties: false,
+      },
+    },
+  },
+})
+
+export interface RunSnapshot {
+  sessionID: string
+  name: string
+  status: "running" | "done" | "failed"
+  model?: string
+  concurrency: number
+  startedAt: number
+  finishedAt?: number
+  agents: number
+  stages: Array<{
+    id: string
+    agent?: string
+    role?: string
+    model?: string
+    status: "pending" | "running" | "done" | "failed"
+    cached?: boolean
+    sessionID?: string
+    durationMs?: number
+    tokens?: { input: number; output: number }
+    error?: string
+  }>
+}

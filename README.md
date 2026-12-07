@@ -41,6 +41,13 @@ Config reloads live; no restart needed. Verify with any session: the model shoul
 5. **Resume.** A failed run keeps a journal of finished stages; running the same script again skips
    them (`↺ cached`) and only re-runs what did not finish.
 
+## TUI panel
+
+The plugin also ships a TUI part: a workflow panel (stage list, per-stage status, duration, output
+tokens, live elapsed time for the running stage) that opens automatically in the session that started
+the run, plus a one-line status strip above the composer. `/workflow-panel` reopens the panel; `Esc`
+closes it. The panel keeps the last snapshot, so it still shows the finished run.
+
 ## Script API
 
 The script body is an async function. Everything below is available inside it.
