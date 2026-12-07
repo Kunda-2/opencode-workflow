@@ -7,6 +7,7 @@ export interface RunnerOptions {
   filename?: string
   concurrency: number
   roles: string[]
+  plan?: unknown[]
   cached?: Record<string, unknown>
   onStageResult?: (id: string, result: unknown) => void
   timeoutMs: number
@@ -86,6 +87,7 @@ export function runWorkflow(options: RunnerOptions): Promise<ScriptResult> {
       filename: options.filename,
       concurrency: options.concurrency,
       roles: options.roles,
+      plan: options.plan ?? [],
       cached: options.cached ?? {},
     })
   })

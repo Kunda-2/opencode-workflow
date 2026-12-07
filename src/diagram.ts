@@ -52,7 +52,7 @@ function assertAcyclic(specs: StageSpec[]) {
   for (const spec of specs) visit(spec.id)
 }
 
-function label(stage: StageSpec | StageState): string {
+export function label(stage: StageSpec | StageState): string {
   const detail = stage.role ?? stage.model
   const who = [stage.agent, detail].filter(Boolean).join(" · ")
   return who ? `${stage.id} (${who})` : stage.id

@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { For, Show, createSignal } from "solid-js"
+import { label, renderFlow } from "./src/diagram"
 import { WorkflowRpc, type RunSnapshot } from "./src/rpc"
 
 const PANEL = "workflow.run"
@@ -8,7 +9,7 @@ const [now, setNow] = createSignal(Date.now())
 const [selected, setSelected] = createSignal(0)
 
 const MARK: Record<string, string> = { pending: "○", running: "◐", done: "●", failed: "✗" }
-const HEAD: Record<string, string> = { running: "运行中", done: "已完成", failed: "失败" }
+const HEAD: Record<string, string> = { planned: "待确认", running: "运行中", done: "已完成", failed: "失败" }
 
 function dots(done: number, total: number): string {
   if (!total) return ""
@@ -21,20 +22,36 @@ function secs(ms: number | undefined): string {
   return ms === undefined || ms === null ? "" : `${(ms / 1000).toFixed(1)}s`
 }
 
+/** The dependency tree with a status mark in front of every stage. */
+function tree(stages: RunSnapshot["stages"], picked: number): string[] {
+  const states = stages.map((stage) => ({ ...stage, status: stage.status }))
+  return renderFlow(states as any).split("\n").map((line) => {
+    const prefix = /^([│├└─ ]*)/.exec(line)?.[0] ?? ""
+    const rest = line.slice(prefix.length)
+    const index = stages.findIndex((stage) => rest.startsWith(label(stage as any)))
+    const stage = stages[index]
+    const mark = stage ? (stage.cached ? "↺" : (MARK[stage.status] ?? "○")) : " "
+    const cursor = index === picked ? "▸" : " "
+    return `${prefix}${cursor} ${mark} ${rest}`
+  })
+}
+
 export default Plugin.define({
   id: "workflow.tui",
   setup(context: any) {
     const timer = setInterval(() => setNow(Date.now()), 1000)
     const fg = (key: string) => context.theme?.text?.[key] ?? undefined
     const rpc = context.client.rpc(WorkflowRpc)
+    // The session the user is looking at, learned from the composer slot; the
+    // router route is not a reliable source for it.
+    let activeSession: string | undefined
 
     const stop = rpc.events.on("progress", (event: any) => {
       try {
         const run = JSON.parse(event.data.run) as RunSnapshot
         setRuns((previous) => ({ ...previous, [run.sessionID]: run }))
         setSelected(0)
-        const route = context.ui.router.current?.()
-        if (run.status === "running" && route?.type === "session" && route.sessionID === run.sessionID) {
+        if ((run.status === "planned" || run.status === "running") && run.sessionID === activeSession) {
           context.ui.panel.open(PANEL)
         }
       } catch {
@@ -42,40 +59,46 @@ export default Plugin.define({
       }
     })
 
-    /** The whole panel is one column of pre-built strings: no mixed JSX children,
-     * which is what crashed the slot renderer. */
+    /** The whole panel is one column of pre-built strings: no mixed JSX children. */
     const lines = (sessionID: string | undefined): string[] => {
       const run = sessionID ? runs()[sessionID] : undefined
-      if (!run) return ["没有正在运行或最近完成的工作流。"]
+      if (!run) return ["这个会话还没有工作流。", "", "让助手先用 workflow_plan 创建一个。"]
       const stages = Array.isArray(run.stages) ? run.stages : []
       const finished = stages.filter((stage) => stage.status === "done" || stage.status === "failed").length
+      const pick = stages.length ? Math.min(selected(), stages.length - 1) : -1
+      const stage = stages[pick]
+
       const out: string[] = []
       out.push(`${run.name}  ${HEAD[run.status] ?? run.status}`)
-      out.push(`${dots(finished, stages.length)} ${finished}/${stages.length} · ${run.agents} 子代理 · ${run.model ?? "默认模型"} · 并发 ${run.concurrency}`)
+      out.push(
+        `${dots(finished, stages.length)} ${finished}/${stages.length} · ${run.model ?? "默认模型"} · 并发 ${run.concurrency}` +
+          (run.agents ? ` · ${run.agents} 子代理` : ""),
+      )
       out.push("")
-      stages.forEach((stage, index) => {
-        const cursor = index === Math.min(selected(), stages.length - 1) ? "▸" : " "
-        const mark = stage.cached ? "↺" : (MARK[stage.status] ?? "○")
-        const agent = stage.agent ?? "build"
-        const detail = stage.role ? `${agent}·${stage.role}` : agent
+      out.push(...tree(stages, pick))
+      out.push("")
+      if (stage) {
+        const waits = stage.deps?.length ? `等待 ${stage.deps.join(", ")}` : "入口阶段"
         const time =
-          stage.status === "running"
+          stage.status === "running" && run.status === "running"
             ? `${Math.max(0, Math.round((now() - run.startedAt) / 1000))}s…`
             : stage.cached
               ? "cached"
               : secs(stage.durationMs)
-        const tokens = stage.tokens?.output ? `${stage.tokens.output} tok` : ""
-        const error = stage.error ? stage.error.slice(0, 40) : ""
-        out.push(`${cursor} ${mark} ${String(stage.id ?? "").padEnd(22)} ${detail}  ${[time, tokens, error].filter(Boolean).join("  ")}`)
-      })
+        out.push(`▸ ${stage.id}  ${[stage.agent ?? "build", stage.role ?? stage.model ?? "", waits].filter(Boolean).join(" · ")}`)
+        out.push(`  ${HEAD[stage.status] ?? stage.status}${time ? ` · ${time}` : ""}${stage.tokens?.output ? ` · ${stage.tokens.output} tok` : ""}`)
+        if (stage.error) out.push(`  ${stage.error.slice(0, 60)}`)
+      } else {
+        out.push("（没有阶段）")
+      }
       out.push("")
-      out.push("↑↓ 选择 · Enter 查看子会话 · Esc 关闭")
+      out.push("↑↓ 选择 · Enter 查看子会话 · Esc 关闭 · /workflow-panel 重新打开")
       return out
     }
 
     const Panel = (props: { panel: any }) => (
       <box flexDirection="column" paddingLeft={1} paddingRight={1} paddingTop={1}>
-        <Show when={runs()[props.panel.sessionID]} fallback={<text fg={fg("muted")}>没有正在运行或最近完成的工作流。</text>}>
+        <Show when={runs()[props.panel.sessionID]}>
           <text fg={fg("base")}>{lines(props.panel.sessionID)[0]}</text>
           <text fg={fg("muted")}>{lines(props.panel.sessionID)[1]}</text>
           <For each={lines(props.panel.sessionID).slice(2, -1)}>
@@ -87,12 +110,15 @@ export default Plugin.define({
     )
 
     const Strip = (props: { sessionID?: string }) => {
+      activeSession = props.sessionID
       const run = () => (props.sessionID ? runs()[props.sessionID] : undefined)
-      const active = () => run()?.status === "running"
+      const active = () => run()?.status === "running" || run()?.status === "planned"
       const finished = () =>
         run()?.stages?.filter((stage) => stage.status === "done" || stage.status === "failed").length ?? 0
       const runningID = () => run()?.stages?.find((stage) => stage.status === "running")?.id ?? ""
-      const line = () => `◐ ${run()?.name ?? ""} ${dots(finished(), run()?.stages?.length ?? 0)} ${finished()}/${run()?.stages?.length ?? 0} · ${runningID()}`
+      const head = () => (run()?.status === "planned" ? "○ 待确认 " : "◐ ")
+      const line = () =>
+        `${head()}${run()?.name ?? ""} ${dots(finished(), run()?.stages?.length ?? 0)} ${finished()}/${run()?.stages?.length ?? 0}${runningID() ? ` · ${runningID()}` : ""}`
       return (
         <Show when={active()}>
           <text fg={fg("muted")}>{line()}</text>
@@ -110,13 +136,20 @@ export default Plugin.define({
       render: (panel: any) => (panel?.name === PANEL ? <Panel panel={panel} /> : <box />),
     })
 
+    const panelOpen = () => {
+      const current = context.ui.panel.current?.()
+      return (typeof current === "string" ? current : current?.name) === PANEL
+    }
     const currentStage = () => {
-      const route = context.ui.router.current?.()
-      const run = route?.type === "session" ? runs()[route.sessionID] : undefined
+      const run = activeSession ? runs()[activeSession] : undefined
       const stages = Array.isArray(run?.stages) ? run!.stages : []
       return stages[Math.min(selected(), stages.length - 1)]
     }
-    const panelOpen = () => context.ui.panel.current?.()?.name === PANEL
+    const openPanel = () => {
+      const opened = context.ui.panel.open(PANEL)
+      if (opened === false) context.ui.toast.show({ message: "先打开一个会话", variant: "warning" })
+      return opened
+    }
 
     const unregisterKeys = context.keymap.layer(() => ({
       mode: "global",
@@ -144,11 +177,7 @@ export default Plugin.define({
           group: "Workflow",
           palette: true,
           slash: { name: "workflow-panel" },
-          run: () => {
-            const route = context.ui.router.current?.()
-            if (route?.type === "session") context.ui.panel.open(PANEL)
-            else context.ui.toast.show({ message: "先打开一个会话", variant: "warning" })
-          },
+          run: openPanel,
         },
       ],
     }))

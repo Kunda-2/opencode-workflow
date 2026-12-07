@@ -29,17 +29,18 @@ Config reloads live; no restart needed. Verify with any session: the model shoul
 
 1. **Ask first.** The assistant asks you — through the native question prompt, not a plugin form — for the
    default subagent model (a few enabled `provider/model` IDs to pick from), the max concurrency (1–16)
-   and optional per-role models. The tool refuses to run without `model` and `concurrency`, so the choice
-   is always explicit. `ask:false` uses the configured defaults instead.
-2. **Show the plan.** `plan([...])` in the script is rendered as an indented flow and a Mermaid
-   `flowchart TD`, posted to the session as a synthetic message.
-3. **Publish progress.** The plan is posted once, every stage transition updates the tool progress line,
-   and a final status table (`✓ done / ▶ running / · pending`, duration, output tokens, errors) is posted
-   when the run ends. `progressMessages: "all"` posts every transition too — but those messages land in
-   the caller's context as user messages, so the default keeps it to two.
-4. **Report.** The tool returns the plan, the final status table and `report(value)` to the model.
-5. **Resume.** A failed run keeps a journal of finished stages; running the same script again skips
-   them (`↺ cached`) and only re-runs what did not finish.
+   and optional per-role models. `workflow_plan` refuses to run without `model` and `concurrency`, so the
+   choice is always explicit. `ask:false` uses the configured defaults instead.
+2. **Create and show the plan.** `workflow_plan` takes every stage and its deps up front, validates the
+   graph (unknown deps, cycles, undefined roles), opens the workflow panel with the whole dependency tree,
+   posts the diagram (indented flow + Mermaid `flowchart TD`) into the session, and returns a token.
+   Nothing runs yet.
+3. **Confirm, then run.** The assistant shows you the flow and asks whether to start or change it.
+   `workflow` refuses to run without `confirmed: true` and a valid plan token, and takes the script that
+   drives the stages. The panel follows every stage transition; a final status table is posted at the end.
+4. **Report.** `workflow` returns the plan, the final status table and `report(value)` to the model.
+5. **Resume.** A failed run keeps a journal of finished stages; running the same plan and script again
+   skips them (`↺ cached`) and only re-runs what did not finish.
 
 ## TUI panel
 
@@ -47,9 +48,12 @@ The plugin also ships a TUI part: a bordered workflow panel styled with the nati
 (`text.base`, `text.muted`, `text.faint`, `text.action`, `text.done`, `text.removed`, `border.base`).
 It opens automatically in the session that started the run and keeps the last snapshot.
 
+- It opens as soon as `workflow_plan` creates the plan — before anything runs — showing the whole
+  dependency tree with a status mark per stage, and keeps following the run.
 - `↑`/`↓` select a stage, `Enter` opens that stage's child session, `Esc` closes the panel.
-- A one-line status strip above the composer shows the running workflow while it runs.
-- `/workflow-panel` reopens the panel for the current session.
+- `/workflow-panel` reopens it at any time; every plan or progress event reopens it while a workflow is
+  active in the session you are looking at.
+- A one-line status strip above the composer shows the active workflow (plan or run).
 
 TUI parts are loaded by the TUI process; after changing `tui.tsx` run `/reload` (or restart the TUI).
 
@@ -60,7 +64,7 @@ The tool asks the user for model and concurrency *before* the script runs; nothi
 
 | Call | Returns | Notes |
 | --- | --- | --- |
-| `plan([{ id, agent?, role?, model?, deps? }])` | — | Declares every stage up front; required before `stage()`. `deps` order the flow. |
+| *(the plan)* | — | Declared in `workflow_plan`, not in the script: `[{ id, agent?, role?, model?, deps }]`. `plan()` inside a script is an error. |
 | `await stage(id, prompt, { agent?, model?, role?, title?, keep? })` | `{ sessionID, agent, text, tokens, cost }` | Runs one declared stage: creates a real session, sends the prompt, waits for idle, returns the last assistant text. Dependencies must be finished first. |
 | `await agent(prompt, {...})` | same | Ad-hoc session not in the plan (no diagram entry, no progress row). |
 | `await parallel(items, fn, { concurrency })` | results in input order | Capped fan-out, default from the user's answer. A failure stops new items from starting. Up to 4096 items. |
@@ -73,16 +77,21 @@ The tool asks the user for model and concurrency *before* the script runs; nothi
 Model resolution per call: explicit `model` → `role` (from the user's answer) → the user's default model →
 the agent's own default. The default agent is `build` unless the plugin option says otherwise.
 
-### Example: plan, fan out, report
+### Example: plan, confirm, fan out, report
+
+`workflow_plan` receives the plan and shows it:
 
 ```js
-plan([
+;[
   { id: "plan", agent: "build" },
   { id: "review:a", role: "review", deps: ["plan"] },
   { id: "review:b", role: "review", deps: ["plan"] },
   { id: "tests", deps: ["plan"] },
   { id: "synth", agent: "build", deps: ["review:a", "review:b", "tests"] },
-])
+]
+```
+
+After the user confirms, `workflow` runs this script against that plan:
 
 const planOut = await stage("plan", "List the files changed on this branch and split them into two review groups. Reply as JSON.")
 const groups = JSON.parse(planOut.text.match(/\[[\s\S]*\]/)[0]).slice(0, 2)

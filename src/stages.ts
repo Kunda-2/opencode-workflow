@@ -3,6 +3,7 @@ import type { AgentOptions, AgentResult } from "./sandbox"
 
 export interface StageRuntime {
   readonly stages: StageState[]
+  /** Kept only to give scripts that still call plan() a clear error. */
   plan(specs: StageSpec[]): void
   stage(id: string, prompt: string, options?: AgentOptions): Promise<AgentResult>
 }
@@ -10,6 +11,8 @@ export interface StageRuntime {
 /** Stage bookkeeping for one workflow: declared plan, dependency checks,
  * status transitions, and the events the caller renders. */
 export interface StageOptions {
+  /** The plan the user confirmed in workflow_plan. */
+  initialPlan?: StageSpec[]
   knownRoles?: string[]
   /** Results from a previous attempt of the same run, keyed by stage id. */
   cached?: Record<string, AgentResult>
@@ -21,18 +24,18 @@ export function createStages(
   emit: (type: "plan" | "stage", stages: StageState[]) => void,
   options: StageOptions = {},
 ): StageRuntime {
-  const { knownRoles = [], cached = {}, onResult } = options
-  let stages: StageState[] = []
-
-  const plan = (specs: StageSpec[]) => {
-    if (stages.length > 0) throw new Error("plan() can only be declared once per workflow")
-    for (const spec of normalizeStages(specs)) {
-      if (spec.role && !knownRoles.includes(spec.role)) {
-        throw new Error(`unknown role "${spec.role}" (${knownRoles.join(", ") || "none configured"})`)
-      }
+  const { knownRoles = [], cached = {}, onResult, initialPlan = [] } = options
+  const specs = normalizeStages(initialPlan)
+  for (const spec of specs) {
+    if (spec.role && !knownRoles.includes(spec.role)) {
+      throw new Error(`stage "${spec.id}" uses role "${spec.role}" which the user did not define`)
     }
-    stages = normalizeStages(specs).map((spec) => ({ ...spec, status: "pending" }))
-    emit("plan", stages)
+  }
+  let stages: StageState[] = specs.map((spec) => ({ ...spec, status: "pending" }))
+  emit("plan", stages)
+
+  const plan = (_specs: StageSpec[]) => {
+    throw new Error("the plan comes from workflow_plan: remove plan() from the script and call stage(id, prompt)")
   }
 
   const stage = async (id: string, prompt: string, options: AgentOptions = {}): Promise<AgentResult> => {

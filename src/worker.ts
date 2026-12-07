@@ -26,17 +26,18 @@ parentPort?.on("message", async (message: any) => {
   }
   if (message?.type !== "run") return
 
-  const stages = createStages(
-    (prompt, options) => call("agent", [prompt, options]),
-    (event, states) => parentPort?.postMessage({ type: "event", event, stages: states }),
-    {
-      knownRoles: Array.isArray(message.roles) ? message.roles : [],
-      cached: (message.cached ?? {}) as Record<string, any>,
-      onResult: (id, result) => parentPort?.postMessage({ type: "stage-result", id, result }),
-    },
-  )
-
   try {
+    const stages = createStages(
+      (prompt, options) => call("agent", [prompt, options]),
+      (event, states) => parentPort?.postMessage({ type: "event", event, stages: states }),
+      {
+        initialPlan: Array.isArray(message.plan) ? message.plan : [],
+        knownRoles: Array.isArray(message.roles) ? message.roles : [],
+        cached: (message.cached ?? {}) as Record<string, any>,
+        onResult: (id, result) => parentPort?.postMessage({ type: "stage-result", id, result }),
+      },
+    )
+
     const result = await runWorkflowScript(message.script, {
       agent: (prompt, options) => call("agent", [prompt, options]),
       run: (command, options) => call("run", [command, options]),

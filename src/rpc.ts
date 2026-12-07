@@ -35,7 +35,7 @@ export const WorkflowRpc = Rpc.define({
 export interface RunSnapshot {
   sessionID: string
   name: string
-  status: "running" | "done" | "failed"
+  status: "planned" | "running" | "done" | "failed"
   model?: string
   concurrency: number
   startedAt: number
@@ -46,6 +46,7 @@ export interface RunSnapshot {
     agent?: string
     role?: string
     model?: string
+    deps?: string[]
     status: "pending" | "running" | "done" | "failed"
     cached?: boolean
     sessionID?: string

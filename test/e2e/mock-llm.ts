@@ -18,7 +18,7 @@ export function startMockLLM(options: { failStageOnce?: boolean } = {}): MockLLM
   const requests: any[] = []
   // Fails the second stage for the whole first parent run, so the retries do not
   // mask it and a rerun has to resume from the journal.
-  let parentRuns = 0
+  let runCalls = 0
   let failStageTwo = false
 
   const server = Bun.serve({
@@ -33,6 +33,7 @@ export function startMockLLM(options: { failStageOnce?: boolean } = {}): MockLLM
       const body = await request.json()
       requests.push(body)
       const userText = lastUserText(body)
+      const toolText = toolResults(body)
 
       if (userText.includes("STAGE_TASK")) {
         if (failStageTwo && userText.includes("STAGE_TASK two")) {
@@ -43,33 +44,50 @@ export function startMockLLM(options: { failStageOnce?: boolean } = {}): MockLLM
       if (isTitleRequest(body)) {
         return sse([chunk({ role: "assistant", content: "mock title" }, null), chunk({}, "stop")])
       }
-      if (hasToolResult(body)) {
-        return sse([chunk({ role: "assistant", content: "WORKFLOW_FINISHED: ok" }, null), chunk({}, "stop")])
-      }
 
-      parentRuns += 1
-      failStageTwo = options.failStageOnce === true && parentRuns === 1
       const parallel = /parallel/i.test(userText)
+      const plan = parallel ? [{ id: "a" }, { id: "b" }] : [{ id: "a" }, { id: "b", deps: ["a"] }]
       const script = parallel
         ? [
-            'plan([{ id: "a" }, { id: "b" }])',
             'const out = await parallel(["a", "b"], (id) => stage(id, "STAGE_TASK " + id))',
             "report({ texts: out.map((item) => item.text) })",
           ].join("\n")
         : [
-            'plan([{ id: "a" }, { id: "b", deps: ["a"] }])',
             'const one = await stage("a", "STAGE_TASK one")',
             'const two = await stage("b", "STAGE_TASK two")',
             "report({ texts: [one.text, two.text] })",
           ].join("\n")
 
-      const args = JSON.stringify({ script, name: "e2e", ask: false, model: "mock/mock", concurrency: 2 })
+      const token = /token: ([0-9a-f-]+)/.exec(toolText)?.[1]
+      if (token && !/e2e: ok in|e2e failed after/.test(toolText)) {
+        // second step: the plan is confirmed, start the run
+        runCalls += 1
+        failStageTwo = options.failStageOnce === true && runCalls === 1
+        const args = JSON.stringify({ token, script, confirmed: true })
+        return sse([
+          chunk(
+            {
+              role: "assistant",
+              content: null,
+              tool_calls: [{ index: 0, id: "call_mock_2", type: "function", function: { name: "workflow", arguments: args } }],
+            },
+            null,
+          ),
+          chunk({}, "tool_calls"),
+        ])
+      }
+      if (token) {
+        return sse([chunk({ role: "assistant", content: "WORKFLOW_FINISHED: ok" }, null), chunk({}, "stop")])
+      }
+
+      // first step: create the plan (no confirmation needed in the mock run)
+      const args = JSON.stringify({ name: "e2e", plan, ask: false, model: "mock/mock", concurrency: 2 })
       return sse([
         chunk(
           {
             role: "assistant",
             content: null,
-            tool_calls: [{ index: 0, id: "call_mock_1", type: "function", function: { name: "workflow", arguments: args } }],
+            tool_calls: [{ index: 0, id: "call_mock_1", type: "function", function: { name: "workflow_plan", arguments: args } }],
           },
           null,
         ),
@@ -85,6 +103,13 @@ export function startMockLLM(options: { failStageOnce?: boolean } = {}): MockLLM
   }
 }
 
+function toolResults(body: any): string {
+  return (body?.messages ?? [])
+    .filter((message: any) => message?.role === "tool")
+    .map((message: any) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
+    .join("\n")
+}
+
 function lastUserText(body: any): string {
   const messages = Array.isArray(body?.messages) ? body.messages : []
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -98,10 +123,6 @@ function lastUserText(body: any): string {
 function isTitleRequest(body: any): boolean {
   const system = (body?.messages ?? []).find((message: any) => message?.role === "system")
   return JSON.stringify(system?.content ?? "").includes("You name conversations")
-}
-
-function hasToolResult(body: any): boolean {
-  return (body?.messages ?? []).some((message: any) => message?.role === "tool")
 }
 
 function chunk(delta: Record<string, unknown>, finish: string | null) {

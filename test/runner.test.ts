@@ -9,13 +9,13 @@ test("a worker run reports results, logs and events", async () => {
   const logs: string[] = []
   const result = await runWorkflow({
     script: `
-      plan([{ id: "a" }, { id: "b", deps: ["a"] }])
       log("starting")
       const a = await stage("a", "go")
       const b = await stage("b", "go")
       const out = await run("echo ok")
       report({ a: a.text, b: b.text, out: out.stdout })`,
     concurrency: 2,
+    plan: [{ id: "a" }, { id: "b", deps: ["a"] }],
     timeoutMs: 5000,
     host: { agent: async () => agentReply, run: async () => runResult },
     onEvent: (type) => events.push(type),
@@ -31,6 +31,7 @@ test("host errors surface to the script and the caller", async () => {
   const failure = runWorkflow({
     script: `await agent("x")`,
     concurrency: 1,
+    plan: [{ id: "a" }],
     timeoutMs: 5000,
     host: {
       agent: async () => {
@@ -47,6 +48,7 @@ test("a runaway script is killed by the worker timeout", async () => {
   const failure = runWorkflow({
     script: `await sleep(10); while (true) {}`,
     concurrency: 1,
+    plan: [{ id: "a" }],
     timeoutMs: 400,
     host: { agent: async () => agentReply, run: async () => runResult },
   })
@@ -63,6 +65,7 @@ test("aborting the run terminates the worker promptly", async () => {
     script: `await sleep(10_000)`,
     concurrency: 1,
     roles: [],
+    plan: [{ id: "a" }],
     timeoutMs: 20_000,
     signal: controller.signal,
     host: { agent: async () => agentReply, run: async () => runResult },
@@ -77,6 +80,7 @@ test("an unknown host method is reported to the script", async () => {
     script: `await run("echo hi")`,
     concurrency: 1,
     roles: [],
+    plan: [{ id: "a" }],
     timeoutMs: 5000,
     host: { agent: async () => agentReply } as any,
   })
@@ -88,6 +92,7 @@ test("the report is serialized for the main thread", async () => {
     script: `report({ when: new Date(0), set: new Set([1]) })`,
     concurrency: 1,
     roles: [],
+    plan: [{ id: "a" }],
     timeoutMs: 5000,
     host: { agent: async () => agentReply, run: async () => runResult },
   })
@@ -98,7 +103,8 @@ test("the report is serialized for the main thread", async () => {
 test("a plan with an unknown role fails before any agent runs", async () => {
   let calls = 0
   const failure = runWorkflow({
-    script: `plan([{ id: "a", role: "typo" }])`,
+    script: `await stage("a", "go")`,
+    plan: [{ id: "a", role: "typo" }],
     concurrency: 1,
     roles: ["review"],
     timeoutMs: 5000,
@@ -110,6 +116,6 @@ test("a plan with an unknown role fails before any agent runs", async () => {
       run: async () => runResult,
     },
   })
-  await expect(failure).rejects.toThrow('unknown role "typo"')
+  await expect(failure).rejects.toThrow('uses role "typo"')
   expect(calls).toBe(0)
 })
