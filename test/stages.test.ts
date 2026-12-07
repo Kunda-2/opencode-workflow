@@ -50,3 +50,9 @@ test("an undeclared stage is rejected and a failing stage is marked failed", asy
   expect(stages.stages[0].status).toBe("failed")
   expect(stages.stages[0].error).toBe("boom")
 })
+
+test("a plan can only be declared once", () => {
+  const stages = createStages(async () => reply("ok"), () => {})
+  stages.plan([{ id: "a" }])
+  expect(() => stages.plan([{ id: "b" }])).toThrow("only be declared once")
+})

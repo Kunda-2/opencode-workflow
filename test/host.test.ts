@@ -4,9 +4,14 @@ import { createHost } from "../src/host"
 function makeCtx(messages?: Array<Record<string, unknown>>) {
   const created: Array<Record<string, unknown>> = []
   const removed: string[] = []
+  const checks: Array<Record<string, unknown>> = []
   const ctx = {
     location: { directory: "/tmp" },
-    permission: { assert: async () => {} },
+    permission: {
+      assert: async (input: Record<string, unknown>) => {
+        checks.push(input)
+      },
+    },
     session: {
       create: async (input: Record<string, unknown>) => {
         created.push(input)
@@ -23,7 +28,7 @@ function makeCtx(messages?: Array<Record<string, unknown>>) {
       },
     },
   }
-  return { ctx: ctx as any, created, removed }
+  return { ctx: ctx as any, created, removed, checks }
 }
 
 const config = {
@@ -77,5 +82,49 @@ test("a failed agent keeps its session and reports the provider error", async ()
   const host = createHost(ctx, config)
   const error = await host.agent("x").catch((failure: Error) => failure)
   expect(String(error)).toContain("Insufficient Balance")
+  expect(removed).toEqual([])
+})
+
+test("agent and shell calls go through the permission rules", async () => {
+  const { ctx, checks } = makeCtx()
+  const host = createHost(ctx, config)
+  await host.agent("x", { role: "review" })
+  await host.run("echo hi")
+
+  expect(checks[0]).toMatchObject({ action: "subagent", resources: ["build"], save: ["build"] })
+  expect(checks[1]).toMatchObject({ action: "shell", resources: ["echo hi"] })
+})
+
+test("agent calls past maxAgents are rejected", async () => {
+  const { ctx } = makeCtx()
+  const host = createHost(ctx, { ...config, maxAgents: 1 })
+  await host.agent("first")
+  await expect(host.agent("second")).rejects.toThrow("exceeded 1 agent calls")
+})
+
+test("run returns stdout and can allow a non-zero exit", async () => {
+  const { ctx } = makeCtx()
+  const host = createHost(ctx, config)
+
+  const ok = await host.run("echo hello")
+  expect(ok.code).toBe(0)
+  expect(ok.stdout.trim()).toBe("hello")
+
+  const failed = await host.run("exit 3", { allowFailure: true })
+  expect(failed.code).toBe(3)
+
+  await expect(host.run("exit 4")).rejects.toThrow("command failed (exit 4)")
+})
+
+test("run kills a command that exceeds its timeout", async () => {
+  const { ctx } = makeCtx()
+  const host = createHost(ctx, { ...config, shellTimeoutMs: 150 })
+  await expect(host.run("sleep 5")).rejects.toThrow("timed out after 150ms")
+})
+
+test("keepSessions leaves successful sessions in place", async () => {
+  const { ctx, removed } = makeCtx()
+  const host = createHost(ctx, { ...config, keepSessions: true })
+  await host.agent("x")
   expect(removed).toEqual([])
 })

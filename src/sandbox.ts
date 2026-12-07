@@ -78,6 +78,7 @@ export async function runWorkflowScript(
     },
     sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0))),
     parallel: makeParallel(options.concurrency ?? 4),
+    pipeline: makePipeline(),
     console: { log: record, info: record, warn: record, error: record, debug: record },
     JSON,
     Math,
@@ -117,6 +118,8 @@ function safeStringify(value: unknown): string {
   }
 }
 
+const MAX_ITEMS = 4096
+
 /**
  * Ordered fan-out with a concurrency cap. A failure stops new items from
  * starting; already-running calls finish before the error surfaces.
@@ -128,6 +131,7 @@ function makeParallel(defaultLimit: number) {
     options: { concurrency?: number } = {},
   ): Promise<R[]> {
     const list = Array.from(items)
+    if (list.length > MAX_ITEMS) throw new Error(`parallel(): ${list.length} items exceeds the ${MAX_ITEMS} cap`)
     const limit = Math.max(1, Math.floor(Number(options.concurrency) || defaultLimit))
     const results = new Array<R>(list.length)
     let cursor = 0
@@ -147,6 +151,18 @@ function makeParallel(defaultLimit: number) {
     }
 
     await Promise.all(Array.from({ length: Math.min(limit, list.length) }, worker))
+    return results
+  }
+}
+
+/** Sequential per-item pipeline: order is preserved and the first failure stops
+ * the run, matching the gated style of Claude Code's pipeline(). */
+function makePipeline() {
+  return async function pipeline<T, R>(items: Iterable<T>, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+    const list = Array.from(items)
+    if (list.length > MAX_ITEMS) throw new Error(`pipeline(): ${list.length} items exceeds the ${MAX_ITEMS} cap`)
+    const results: R[] = []
+    for (let index = 0; index < list.length; index += 1) results.push(await fn(list[index], index))
     return results
   }
 }

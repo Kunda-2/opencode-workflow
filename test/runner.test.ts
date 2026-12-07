@@ -55,3 +55,61 @@ test("a runaway script is killed by the worker timeout", async () => {
   expect(String(error)).toContain("timed out")
   expect(Date.now() - started).toBeLessThan(3000)
 })
+
+test("aborting the run terminates the worker promptly", async () => {
+  const controller = new AbortController()
+  const started = Date.now()
+  const failure = runWorkflow({
+    script: `await sleep(10_000)`,
+    concurrency: 1,
+    roles: [],
+    timeoutMs: 20_000,
+    signal: controller.signal,
+    host: { agent: async () => agentReply, run: async () => runResult },
+  })
+  setTimeout(() => controller.abort(), 50)
+  await expect(failure).rejects.toThrow("aborted")
+  expect(Date.now() - started).toBeLessThan(3000)
+})
+
+test("an unknown host method is reported to the script", async () => {
+  const failure = runWorkflow({
+    script: `await run("echo hi")`,
+    concurrency: 1,
+    roles: [],
+    timeoutMs: 5000,
+    host: { agent: async () => agentReply } as any,
+  })
+  await expect(failure).rejects.toThrow('unknown host method "run"')
+})
+
+test("the report is serialized for the main thread", async () => {
+  const result = await runWorkflow({
+    script: `report({ when: new Date(0), set: new Set([1]) })`,
+    concurrency: 1,
+    roles: [],
+    timeoutMs: 5000,
+    host: { agent: async () => agentReply, run: async () => runResult },
+  })
+  expect((result.report as any).when).toBe("1970-01-01T00:00:00.000Z")
+  expect((result.report as any).set).toEqual({})
+})
+
+test("a plan with an unknown role fails before any agent runs", async () => {
+  let calls = 0
+  const failure = runWorkflow({
+    script: `plan([{ id: "a", role: "typo" }])`,
+    concurrency: 1,
+    roles: ["review"],
+    timeoutMs: 5000,
+    host: {
+      agent: async () => {
+        calls += 1
+        return agentReply
+      },
+      run: async () => runResult,
+    },
+  })
+  await expect(failure).rejects.toThrow('unknown role "typo"')
+  expect(calls).toBe(0)
+})

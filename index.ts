@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import { parseRoles, type RunConfig } from "./src/ask"
 import { renderFlow, renderMermaid, renderStatus, type StageState } from "./src/diagram"
+import { formatRun } from "./src/report"
 import { createHost } from "./src/host"
 import { runWorkflow } from "./src/runner"
 
@@ -154,17 +155,19 @@ export default Plugin.define({
             )
           }
 
-          const seconds = (result.durationMs / 1000).toFixed(1)
-          const header =
-            `${name}: ok in ${seconds}s, model ${settings.model ?? "(agent default)"}, ` +
-            `concurrency ${settings.concurrency}, ${host.stats.agents} agent(s), ${host.stats.commands} command(s)`
-          const diagram =
-            stages.length > 0
-              ? `\n\nplan:\n${renderFlow(stages)}\n\n\`\`\`mermaid\n${renderMermaid(stages)}\n\`\`\`\n\nstatus:\n${renderStatus(stages)}`
-              : ""
-          const report = stringifyReport(result.report)
-          const tail = result.logs.length > 0 ? `\n\nlog:\n${result.logs.slice(-15).join("\n")}` : ""
-          return { content: `${header}${diagram}\n\nreport:\n${report}${tail}` }
+          return {
+            content: formatRun({
+              name,
+              durationMs: result.durationMs,
+              model: settings.model,
+              concurrency: settings.concurrency,
+              agents: host.stats.agents,
+              commands: host.stats.commands,
+              stages,
+              logs: result.logs,
+              report: result.report,
+            }),
+          }
         },
       })
     })
@@ -223,14 +226,4 @@ function stringOption(value: unknown): string | undefined {
 
 function isRoles(value: unknown): value is Record<string, string> {
   return typeof value === "object" && value !== null && Object.values(value).every((entry) => typeof entry === "string")
-}
-
-function stringifyReport(value: unknown): string {
-  if (value === undefined) return "(no report)"
-  if (typeof value === "string") return value
-  try {
-    return JSON.stringify(value, null, 2)
-  } catch {
-    return String(value)
-  }
 }

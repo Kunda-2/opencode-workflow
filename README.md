@@ -47,7 +47,8 @@ The tool asks the user for model and concurrency *before* the script runs; nothi
 | `plan([{ id, agent?, role?, model?, deps? }])` | — | Declares every stage up front; required before `stage()`. `deps` order the flow. |
 | `await stage(id, prompt, { agent?, model?, role?, title?, keep? })` | `{ sessionID, agent, text, tokens, cost }` | Runs one declared stage: creates a real session, sends the prompt, waits for idle, returns the last assistant text. Dependencies must be finished first. |
 | `await agent(prompt, {...})` | same | Ad-hoc session not in the plan (no diagram entry, no progress row). |
-| `await parallel(items, fn, { concurrency })` | results in input order | Capped fan-out, default from the user's answer. A failure stops new items from starting. |
+| `await parallel(items, fn, { concurrency })` | results in input order | Capped fan-out, default from the user's answer. A failure stops new items from starting. Up to 4096 items. |
+| `await pipeline(items, fn)` | results in input order | Sequential per item; the first failure stops the run. |
 | `await run(command, { cwd, timeoutMs, allowFailure })` | `{ code, stdout, stderr }` | Runs through the user's `shell` permission rules. Throws on non-zero exit unless `allowFailure`. |
 | `report(value)` / `return value` | workflow result | Printed as JSON back to the caller. |
 | `log(...)` / `console.log(...)` | — | Streamed as tool progress, last 15 lines echoed in the result. |
