@@ -94,7 +94,9 @@ report({
         "ask": true,              // false allows runs without model/concurrency (configured defaults)
         "progressMessages": true, // false stops synthetic progress messages
         "keepSessions": false,    // keep subagent sessions after a successful run
-        "shellTimeoutMs": 120000,
+        "shellTimeoutMs": 120000,  // per run() command
+        "agentTimeoutMs": 600000,  // per agent()/stage() call; the session is interrupted
+        "runTimeoutMs": 1800000,   // whole workflow; the worker is terminated
         "maxAgents": 32,          // hard cap per workflow run
         "maxCommands": 200,
         "roles": { "review": "provider/model" } // pre-seeded role defaults

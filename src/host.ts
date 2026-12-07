@@ -11,6 +11,7 @@ type PluginContext = {
     wait(input: { sessionID: string }): Promise<void>
     context(input: { sessionID: string }): Promise<unknown[]>
     remove(input: { sessionID: string }): Promise<void>
+    interrupt(input: { sessionID: string; resume?: boolean }): Promise<unknown>
   }
   permission: {
     assert(input: Record<string, unknown>): Promise<void>
@@ -26,6 +27,7 @@ export interface HostConfig {
   shellTimeoutMs: number
   maxAgents: number
   maxCommands: number
+  agentTimeoutMs: number
   signal?: AbortSignal
 }
 
@@ -75,7 +77,13 @@ export function createHost(ctx: PluginContext, config: HostConfig): Host {
 
     try {
       await ctx.session.prompt({ sessionID: session.id, text: prompt })
-      const messages = await collectResult(ctx, session.id)
+      const messages = await withDeadline(
+        collectResult(ctx, session.id),
+        config.agentTimeoutMs || 600_000,
+        config.signal,
+        () => void ctx.session.interrupt({ sessionID: session.id, resume: false }).catch(() => {}),
+        session.id,
+      )
       const result = readResult(messages, agentID, session.id)
       if (!options.keep && !config.keepSessions) {
         await ctx.session.remove({ sessionID: session.id }).catch(() => {})
@@ -117,6 +125,35 @@ export function createHost(ctx: PluginContext, config: HostConfig): Host {
     agent,
     run,
     stats,
+  }
+}
+
+/** Bounds a single agent call: a stuck subagent cannot hold the workflow until
+ * the whole-run timeout. The session is interrupted and kept for inspection. */
+async function withDeadline(
+  work: Promise<Array<Record<string, any>>>,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  onExpire: () => void,
+  sessionID: string,
+): Promise<Array<Record<string, any>>> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+  const expire = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      onExpire()
+      reject(new Error(`agent timed out after ${Math.round(timeoutMs / 1000)}s (session ${sessionID})`))
+    }, timeoutMs)
+  })
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new Error("workflow aborted"))
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([work, expire, aborted])
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener("abort", onAbort)
   }
 }
 

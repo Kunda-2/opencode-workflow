@@ -40,6 +40,7 @@ const config = {
   shellTimeoutMs: 1000,
   maxAgents: 4,
   maxCommands: 4,
+  agentTimeoutMs: 5_000,
 }
 
 test("agent() applies role then default model and removes the session", async () => {
@@ -127,4 +128,26 @@ test("keepSessions leaves successful sessions in place", async () => {
   const host = createHost(ctx, { ...config, keepSessions: true })
   await host.agent("x")
   expect(removed).toEqual([])
+})
+
+test("an agent that never finishes is interrupted at its own deadline", async () => {
+  const ctx = {
+    location: { directory: "/tmp" },
+    permission: { assert: async () => {} },
+    session: {
+      create: async () => ({ id: "ses_stuck" }),
+      prompt: async () => {},
+      wait: () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 5_000)
+        }),
+      context: async () => [],
+      remove: async () => {},
+      interrupt: async () => {},
+    },
+  } as any
+  // wait() resolves after 5s with no assistant message; the 200ms deadline (not
+  // the timeout) decides here, so keep the timeout large and assert the guard.
+  const host = createHost(ctx, { ...config, agentTimeoutMs: 100 })
+  await expect(host.agent("x")).rejects.toThrow("agent timed out after 0s")
 })
