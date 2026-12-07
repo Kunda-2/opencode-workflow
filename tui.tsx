@@ -1,4 +1,4 @@
-import { Plugin, usePlugin } from "@opencode/plugin/tui"
+import { Plugin } from "@opencode/plugin/tui"
 import { For, Show, createSignal } from "solid-js"
 import { WorkflowRpc, type RunSnapshot } from "./src/rpc"
 
@@ -6,17 +6,17 @@ const PANEL = "workflow.run"
 const [runs, setRuns] = createSignal<Record<string, RunSnapshot>>({})
 const [now, setNow] = createSignal(Date.now())
 
-const MARK: Record<string, string> = { pending: "·", running: "▶", done: "✓", failed: "✗" }
-const LABEL: Record<string, string> = { running: "运行中", done: "已完成", failed: "失败" }
+const MARK: Record<string, string> = { pending: "○", running: "◐", done: "●", failed: "✗" }
+const HEAD: Record<string, string> = { running: "运行中", done: "已完成", failed: "失败" }
 
-function progressBar(done: number, total: number): string {
-  const width = 16
-  if (total === 0) return `[${"-".repeat(width)}]`
-  const filled = Math.round((done / total) * width)
-  return `[${"=".repeat(filled)}${"-".repeat(width - filled)}]`
+function dots(done: number, total: number): string {
+  if (total === 0) return ""
+  const shown = Math.min(total, 12)
+  const filled = Math.round((done / total) * shown)
+  return "●".repeat(filled) + "○".repeat(shown - filled)
 }
 
-function seconds(ms: number | undefined): string {
+function elapsed(ms: number | undefined): string {
   return ms === undefined ? "" : `${(ms / 1000).toFixed(1)}s`
 }
 
@@ -38,64 +38,84 @@ export default Plugin.define({
       }
     })
 
-    const color = (key: string) => context.theme?.text?.[key] ?? undefined
+    const fg = (key: string) => context.theme?.text?.[key] ?? undefined
+    const stageColor = (stage: any) =>
+      stage.status === "running" ? fg("action") : stage.status === "done" ? fg("done") : stage.status === "failed" ? fg("removed") : fg("faint")
 
     const Panel = (props: { panel: any }) => {
       const run = () => runs()[props.panel.sessionID]
-      const finished = () =>
-        run()?.stages.filter((stage) => stage.status === "done" || stage.status === "failed").length ?? 0
-      const total = () => run()?.stages.length ?? 0
-      const elapsed = (stage: any) =>
-        stage.status === "running" && run()?.startedAt
-          ? `${Math.max(0, Math.round((now() - run()!.startedAt) / 1000))}s…`
-          : stage.cached
-            ? "cached"
-            : seconds(stage.durationMs)
+      const [selected, setSelected] = createSignal(0)
+      const stages = () => run()?.stages ?? []
+      const finished = () => stages().filter((stage) => stage.status === "done" || stage.status === "failed").length
+      const current = () => Math.max(0, Math.min(selected(), stages().length - 1))
+
+      const move = (delta: number) => {
+        if (stages().length === 0) return
+        setSelected((index) => Math.max(0, Math.min(stages().length - 1, index + delta)))
+      }
+      const openSelected = () => {
+        const stage = stages()[current()]
+        if (!stage?.sessionID) {
+          context.ui.toast.show({ message: `阶段 ${stage?.id ?? ""} 还没有可查看的会话`, variant: "info" })
+          return
+        }
+        props.panel.close?.()
+        context.ui.router.navigate({ type: "session", sessionID: stage.sessionID })
+      }
+
+      context.keymap.layer(() => ({
+        mode: "global",
+        commands: [
+          { id: "workflow.panel.down", bind: "down", run: () => void move(1) },
+          { id: "workflow.panel.up", bind: "up", run: () => void move(-1) },
+          { id: "workflow.panel.open", bind: "return", run: openSelected },
+          { id: "workflow.panel.close", bind: "escape", run: () => props.panel.close?.() },
+        ],
+      }))
 
       return (
-        <box flexDirection="column" padding={1}>
-          <Show when={run()} fallback={<text fg={color("muted")}>没有正在运行或最近完成的工作流。</text>}>
-            {(current) => (
+        <box flexDirection="column" borderStyle="single" borderColor={context.theme?.border?.base ?? undefined} paddingLeft={1} paddingRight={1}>
+          <Show when={run()} fallback={<text fg={fg("muted")}>没有正在运行或最近完成的工作流。</text>}>
+            {(view) => (
               <box flexDirection="column">
                 <box flexDirection="row" justifyContent="space-between">
-                  <text fg={color("base")}>
-                    {current().status === "running" ? "▶ 工作流运行中" : current().status === "done" ? "✓ 工作流已完成" : "✗ 工作流失败"}
-                    {"  "}
-                    {current().name}
-                  </text>
-                  <text fg={color("muted")}>
-                    {finished()}/{total()} 阶段 · {current().agents} 个子代理 · {seconds(now() - current().startedAt)}
+                  <box flexDirection="row">
+                    <text fg={fg("base")}>{view().name}</text>
+                    <text fg={fg("muted")}>{"  "}{HEAD[view().status]}</text>
+                  </box>
+                  <text fg={fg("muted")}>
+                    {dots(finished(), stages().length)} {finished()}/{stages().length} · {view().agents} 个子代理
                   </text>
                 </box>
-                <text fg={color("base")}>
-                  {progressBar(finished(), total())} {LABEL[current().status]}  模型 {current().model ?? "默认"}  并发{" "}
-                  {current().concurrency}
+                <text fg={fg("faint")}>
+                  {view().model ?? "默认模型"} · 并发 {view().concurrency}
                 </text>
                 <box flexDirection="column" paddingTop={1}>
-                  <For each={current().stages}>
-                    {(stage) => (
+                  <For each={stages()}>
+                    {(stage, index) => (
                       <box flexDirection="row">
-                        <text fg={color("base")}>
-                          {stage.cached ? "↺" : (MARK[stage.status] ?? "·")} {stage.id.padEnd(24)}
+                        <text fg={fg("base")}>{index() === current() ? "▸ " : "  "}</text>
+                        <text fg={index() === current() ? fg("base") : fg("muted")}>
+                          {stage.id.padEnd(22)}
                         </text>
-                        <text fg={color("muted")}>
-                          [{stage.agent ?? "build"}
-                          {stage.role ? ` · ${stage.role}` : stage.model ? ` · ${stage.model}` : ""}]
-                        </text>
-                        <text fg={color("muted")}>
-                          {`  ${elapsed(stage)}`}
-                          {stage.tokens && stage.tokens.output > 0 ? `  ${stage.tokens.output} tok` : ""}
-                          {stage.error ? `  ${stage.error.slice(0, 50)}` : ""}
+                        <text fg={stageColor(stage)}>{stage.cached ? "↺ " : `${MARK[stage.status] ?? "○"} `}</text>
+                        <text fg={fg("muted")}>
+                          {stage.agent ?? "build"}
+                          {stage.role ? `·${stage.role}` : ""}
+                          {"  "}
+                          {stage.cached
+                            ? "cached"
+                            : stage.status === "running"
+                              ? `${Math.max(0, Math.round((now() - (run()?.startedAt ?? now())) / 1000))}s…`
+                              : elapsed(stage.durationMs)}
+                          {stage.tokens?.output ? `  ${stage.tokens.output} tok` : ""}
+                          {stage.error ? `  ${stage.error.slice(0, 40)}` : ""}
                         </text>
                       </box>
                     )}
                   </For>
                 </box>
-                <box flexDirection="row" paddingTop={1}>
-                  <text fg={color("muted")}>
-                    会话 {props.panel.sessionID.slice(0, 14)}… · 结果在最后一条工具输出里 · Esc 关闭
-                  </text>
-                </box>
+                <text fg={fg("faint")}>↑↓ 选择 · Enter 查看子会话 · Esc 关闭</text>
               </box>
             )}
           </Show>
@@ -105,21 +125,15 @@ export default Plugin.define({
 
     const Strip = (props: { sessionID?: string }) => {
       const run = () => runs()[props.sessionID ?? ""]
+      const running = () => run()?.status === "running"
       const finished = () =>
         run()?.stages.filter((stage) => stage.status === "done" || stage.status === "failed").length ?? 0
-      const running = () => run()?.stages.find((stage) => stage.status === "running")
-      const fresh = () => {
-        const current = run()
-        if (!current) return false
-        return current.status === "running" || !current.finishedAt || now() - current.finishedAt < 10 * 60_000
-      }
       return (
-        <Show when={fresh() && run()}>
+        <Show when={running()}>
           <box flexDirection="row" paddingLeft={1}>
-            <text fg={color("muted")}>
-              {run()!.status === "running" ? "▶" : run()!.status === "done" ? "✓" : "✗"} {run()!.name}{" "}
-              {progressBar(finished(), run()!.stages.length)} {finished()}/{run()!.stages.length}
-              {running() ? `  ${running()!.id}` : ""}
+            <text fg={fg("muted")}>
+              ◐ {run()!.name} {dots(finished(), run()!.stages.length)} {finished()}/{run()!.stages.length} ·{" "}
+              {run()!.stages.find((stage) => stage.status === "running")?.id ?? ""}
             </text>
           </box>
         </Show>

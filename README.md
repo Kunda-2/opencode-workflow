@@ -43,10 +43,15 @@ Config reloads live; no restart needed. Verify with any session: the model shoul
 
 ## TUI panel
 
-The plugin also ships a TUI part: a workflow panel (stage list, per-stage status, duration, output
-tokens, live elapsed time for the running stage) that opens automatically in the session that started
-the run, plus a one-line status strip above the composer. `/workflow-panel` reopens the panel; `Esc`
-closes it. The panel keeps the last snapshot, so it still shows the finished run.
+The plugin also ships a TUI part: a bordered workflow panel styled with the native theme tokens
+(`text.base`, `text.muted`, `text.faint`, `text.action`, `text.done`, `text.removed`, `border.base`).
+It opens automatically in the session that started the run and keeps the last snapshot.
+
+- `↑`/`↓` select a stage, `Enter` opens that stage's child session, `Esc` closes the panel.
+- A one-line status strip above the composer shows the running workflow while it runs.
+- `/workflow-panel` reopens the panel for the current session.
+
+TUI parts are loaded by the TUI process; after changing `tui.tsx` run `/reload` (or restart the TUI).
 
 ## Script API
 
