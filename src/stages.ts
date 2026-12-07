@@ -12,11 +12,17 @@ export interface StageRuntime {
 export function createStages(
   runAgent: (prompt: string, options: AgentOptions) => Promise<AgentResult>,
   emit: (type: "plan" | "stage", stages: StageState[]) => void,
+  knownRoles: string[] = [],
 ): StageRuntime {
   let stages: StageState[] = []
 
   const plan = (specs: StageSpec[]) => {
     if (stages.length > 0) throw new Error("plan() can only be declared once per workflow")
+    for (const spec of normalizeStages(specs)) {
+      if (spec.role && !knownRoles.includes(spec.role)) {
+        throw new Error(`unknown role "${spec.role}" (${knownRoles.join(", ") || "none configured"})`)
+      }
+    }
     stages = normalizeStages(specs).map((spec) => ({ ...spec, status: "pending" }))
     emit("plan", stages)
   }

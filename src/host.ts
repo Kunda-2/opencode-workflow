@@ -203,10 +203,20 @@ function exec(
   return new Promise((resolve, reject) => {
     const child = spawn(command, {
       shell: true,
+      detached: true,
       cwd: options.cwd,
       env: process.env,
       stdio: ["ignore", "pipe", "pipe"],
     })
+    // shell: true means killing the shell alone leaves grandchildren running
+    const killTree = () => {
+      try {
+        if (child.pid) process.kill(-child.pid, "SIGKILL")
+        else child.kill("SIGKILL")
+      } catch {
+        child.kill("SIGKILL")
+      }
+    }
     let stdout = ""
     let stderr = ""
     let settled = false
@@ -220,11 +230,11 @@ function exec(
       else resolve(result)
     }
     const onAbort = () => {
-      child.kill("SIGKILL")
+      killTree()
       finish(new Error(`command aborted: ${command}`))
     }
     const timer = setTimeout(() => {
-      child.kill("SIGKILL")
+      killTree()
       finish(new Error(`command timed out after ${options.timeoutMs}ms: ${command}`))
     }, options.timeoutMs)
 

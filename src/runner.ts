@@ -6,6 +6,7 @@ export interface RunnerOptions {
   script: string
   filename?: string
   concurrency: number
+  roles: string[]
   timeoutMs: number
   signal?: AbortSignal
   host: Pick<WorkflowHost, "agent" | "run">
@@ -73,6 +74,12 @@ export function runWorkflow(options: RunnerOptions): Promise<ScriptResult> {
     worker.on("error", (error) => finish(error))
     worker.on("exit", (code) => finish(new Error(`workflow worker exited (${code}) without a result`)))
 
-    worker.postMessage({ type: "run", script: options.script, filename: options.filename, concurrency: options.concurrency })
+    worker.postMessage({
+      type: "run",
+      script: options.script,
+      filename: options.filename,
+      concurrency: options.concurrency,
+      roles: options.roles,
+    })
   })
 }

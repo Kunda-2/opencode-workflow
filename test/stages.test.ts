@@ -12,6 +12,7 @@ test("stages walk pending -> running -> done and keep the declared role", async 
       return reply("ok")
     },
     (type, states) => events.push(`${type}:${states.map((stage) => `${stage.id}:${stage.status}`).join(",")}`),
+    ["review"],
   )
 
   stages.plan([
@@ -32,6 +33,11 @@ test("a stage cannot start before its dependencies finish", async () => {
   const stages = createStages(async () => reply("ok"), () => {})
   stages.plan([{ id: "a" }, { id: "b", deps: ["a"] }])
   await expect(stages.stage("b", "go")).rejects.toThrow("before a finished")
+})
+
+test("a plan that uses an unknown role fails before any stage runs", () => {
+  const stages = createStages(async () => reply("ok"), () => {})
+  expect(() => stages.plan([{ id: "a", role: "typo" }])).toThrow("unknown role")
 })
 
 test("an undeclared stage is rejected and a failing stage is marked failed", async () => {

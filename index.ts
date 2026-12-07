@@ -1,15 +1,16 @@
 import { Plugin } from "@opencode/plugin"
-import { askRunConfig, loadDefaults, parseRoles, type RunConfig } from "./src/ask"
+import { parseRoles, type RunConfig } from "./src/ask"
 import { renderFlow, renderMermaid, renderStatus, type StageState } from "./src/diagram"
 import { createHost } from "./src/host"
 import { runWorkflow } from "./src/runner"
 
 const DESCRIPTION = `Run a multi-agent workflow defined by a JavaScript script.
 
-Before running, this tool asks the user (via a form) which model the subagents should use, the maximum
-concurrency, and optional per-role models. It then shows the declared plan as a flow diagram, and posts
-progress updates to the session as stages start and finish. Pass ask:false only when the user already
-decided model and concurrency.
+Before calling it, ask the user with the question tool for (1) the default model for subagents,
+(2) the maximum concurrency (1-16) and (3) optional per-role models; pass the answers as model,
+concurrency and roles. Without model and concurrency this tool refuses to run, so the user's choice
+is always explicit. Pass ask:false only when the user already decided to use the configured defaults.
+It then shows the declared plan as a flow diagram and posts progress into the session as stages run.
 
 The script body is an async function. Declare the whole workflow first so it can be shown, then run it:
 - plan([{ id, agent?, role?, model?, deps?: [id] }])  declares stages; deps order them
@@ -60,31 +61,37 @@ export default Plugin.define({
           properties: {
             script: { type: "string", description: "Async function body. Use plan(), stage(), parallel(), run(), report()." },
             name: { type: "string", description: "Short label for this run, used in titles and progress." },
-            ask: { type: "boolean", description: "Ask the user for model/concurrency/roles first. Default true." },
-            model: { type: "string", description: "Prefill for the default subagent model (provider/model)." },
-            concurrency: { type: "integer", description: "Prefill for max concurrent subagents (1-16)." },
-            roles: { type: "string", description: 'Prefill for per-role models: "review=provider/model, plan=provider/model".' },
+            ask: { type: "boolean", description: "false uses the configured defaults without requiring model/concurrency." },
+            model: { type: "string", description: "The user's chosen default subagent model (provider/model)." },
+            concurrency: { type: "integer", description: "The user's chosen max concurrent subagents (1-16)." },
+            roles: {
+              type: "string",
+              description: 'The user\'s per-role models: "review=provider/model, plan=provider/model".',
+            },
           },
           required: ["script"],
           additionalProperties: false,
         },
         execute: async (input: WorkflowInput, context: any) => {
           const name = input.name?.trim() || "workflow"
-          const seed: Partial<RunConfig> = {
-            model: input.model ?? stringOption(options.model),
-            concurrency: input.concurrency ?? optionalNumber(options.concurrency),
-            roles: { ...configuredRoles, ...parseRoles(input.roles ?? "") },
+          const roles = { ...configuredRoles, ...parseRoles(input.roles ?? "") }
+          const askUser = input.ask !== false && ask
+          if (askUser && (!input.model || !input.concurrency)) {
+            throw new Error(
+              `workflow "${name}" needs the user's choice first. Ask with the question tool: ` +
+                "(1) default model for subagents — offer a few enabled provider/model IDs, " +
+                "(2) max concurrent subagents 1-16, " +
+                '(3) optional per-role models as "role=provider/model" pairs. ' +
+                "Then call workflow again with model, concurrency and roles. " +
+                "Pass ask:false only if the user already decided to use the defaults.",
+            )
           }
-          const defaults = await loadDefaults(ctx as any, seed)
-          const settings =
-            input.ask === false || !ask
-              ? defaults
-              : await askRunConfig(ctx as any, {
-                  sessionID: context.sessionID,
-                  name,
-                  defaults,
-                  signal: context.signal,
-                })
+
+          const settings: RunConfig = {
+            model: input.model ?? stringOption(options.model),
+            concurrency: numberOption(input.concurrency ?? options.concurrency, 4),
+            roles,
+          }
 
           const post = (text: string) => {
             if (!progressMessages) return
@@ -115,6 +122,7 @@ export default Plugin.define({
               script: input.script,
               filename: `${name}.workflow.js`,
               concurrency: settings.concurrency,
+              roles: Object.keys(settings.roles),
               timeoutMs: runTimeoutMs,
               signal: context.signal,
               host,
@@ -141,7 +149,6 @@ export default Plugin.define({
             })
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)
-            if (stages.length > 0) post(renderStatus(stages))
             throw new Error(
               `${name} failed after ${host.stats.agents} agent(s), ${host.stats.commands} command(s): ${message}`,
             )
@@ -175,9 +182,11 @@ export default Plugin.define({
               "Handle this request as a workflow: call the `workflow` tool once with a script that",
               "declares a plan([...]) of stages first, runs them with stage(), parallel() and run(),",
               "and reports a result that says what was verified and what was not.",
-              "The tool asks the user for model, concurrency and per-role models before it runs.",
-              "Do not pass model/concurrency unless the user already stated them; check the report",
-              "before answering. Do not call the workflow tool from inside a workflow stage.",
+              "First ask the user with the question tool: the default model for subagents (offer a",
+              "few enabled provider/model IDs), the max concurrency (1-16) and optional per-role",
+              'models ("role=provider/model" pairs). Then call workflow with model, concurrency and',
+              "roles; it refuses to run without them. Check the report before answering.",
+              "Do not call the workflow tool from inside a workflow stage.",
               "",
               "Request:",
               prompt.text,

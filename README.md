@@ -27,9 +27,10 @@ Config reloads live; no restart needed. Verify with any session: the model shoul
 
 ## What happens on a run
 
-1. **Ask first.** A form asks for the default subagent model (picked from your enabled models, free text
-   allowed), the max concurrency (1–16), and optional per-role models. The answer is remembered as the
-   next run's defaults. `ask:false` skips it.
+1. **Ask first.** The assistant asks you — through the native question prompt, not a plugin form — for the
+   default subagent model (a few enabled `provider/model` IDs to pick from), the max concurrency (1–16)
+   and optional per-role models. The tool refuses to run without `model` and `concurrency`, so the choice
+   is always explicit. `ask:false` uses the configured defaults instead.
 2. **Show the plan.** `plan([...])` in the script is rendered as an indented flow and a Mermaid
    `flowchart TD`, posted to the session as a synthetic message.
 3. **Publish progress.** Every stage transition posts a status table (`✓ done / ▶ running / · pending`,
@@ -38,7 +39,8 @@ Config reloads live; no restart needed. Verify with any session: the model shoul
 
 ## Script API
 
-The script body is an async function. Everything below is available inside it:
+The script body is an async function. Everything below is available inside it.
+The tool asks the user for model and concurrency *before* the script runs; nothing is asked mid-run.
 
 | Call | Returns | Notes |
 | --- | --- | --- |
@@ -51,8 +53,8 @@ The script body is an async function. Everything below is available inside it:
 | `log(...)` / `console.log(...)` | — | Streamed as tool progress, last 15 lines echoed in the result. |
 | `sleep(ms)` | — | |
 
-Model resolution per call: explicit `model` → `role` (from the user's form answer) → the user's default
-model → the agent's own default. The default agent is `build` unless the plugin option says otherwise.
+Model resolution per call: explicit `model` → `role` (from the user's answer) → the user's default model →
+the agent's own default. The default agent is `build` unless the plugin option says otherwise.
 
 ### Example: plan, fan out, report
 
@@ -88,7 +90,7 @@ report({
       "package": "/home/you/.config/opencode/plugins/opencode-workflow",
       "options": {
         "agent": "build",         // default agent
-        "ask": true,              // false skips the model/concurrency form
+        "ask": true,              // false allows runs without model/concurrency (configured defaults)
         "progressMessages": true, // false stops synthetic progress messages
         "keepSessions": false,    // keep subagent sessions after a successful run
         "shellTimeoutMs": 120000,
@@ -114,8 +116,10 @@ report({
 
 ## Limits
 
-- The vm context keeps `process`, `require` and `import` out, but `node:vm` is **not a security boundary**.
+- The script runs in a worker thread (so a runaway loop cannot freeze the server) inside a `node:vm`
+  context that keeps `process`, `require` and `import` out — but that is **not a security boundary**.
   Treat scripts as trusted code (they are written by the agent you are already trusting).
+- The worker is terminated on `runTimeoutMs` (default 30 min) or when the tool call is interrupted.
 - No persistence or resume: a killed session kills the run. Progress lives in the session timeline and in
   the tool progress line; there is no status file to poll from another process.
 - No shell-free file access; use `run()`.
@@ -129,5 +133,6 @@ bun test
 ```
 
 Covers the sandbox (report/return, ordered parallel with a concurrency cap, error propagation, absent host
-globals, script timeout), the plan/flow/Mermaid renderers, the stage state machine against a fake context,
-and the ask-form parsing. The OpenCode session machinery is exercised by a first real run.
+globals, script timeout), the plan/flow/Mermaid renderers, the stage state machine against a fake agent,
+the worker runner (including the timeout that kills a runaway loop), and role parsing. The OpenCode session
+machinery is exercised by a first real run.

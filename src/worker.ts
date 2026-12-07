@@ -15,11 +15,6 @@ function call(method: string, args: unknown[]): Promise<any> {
   })
 }
 
-const stages = createStages(
-  (prompt, options) => call("agent", [prompt, options]),
-  (event, stages) => parentPort?.postMessage({ type: "event", event, stages }),
-)
-
 parentPort?.on("message", async (message: any) => {
   if (message?.type === "reply") {
     const entry = pending.get(message.id)
@@ -30,6 +25,12 @@ parentPort?.on("message", async (message: any) => {
     return
   }
   if (message?.type !== "run") return
+
+  const stages = createStages(
+    (prompt, options) => call("agent", [prompt, options]),
+    (event, states) => parentPort?.postMessage({ type: "event", event, stages: states }),
+    Array.isArray(message.roles) ? message.roles : [],
+  )
 
   try {
     const result = await runWorkflowScript(message.script, {
