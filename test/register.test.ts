@@ -52,7 +52,9 @@ test("register adds exactly one tool and one command", async () => {
 test("the tool refuses to run until the user's model and concurrency are given", async () => {
   const { ctx, tools } = fakeCtx()
   await register(ctx)
-  await expect(tools[0].execute({ script: "report(1)" }, context)).rejects.toThrow("needs the user's choice first")
+  const error = await tools[0].execute({ script: "report(1)" }, context).catch((failure: Error) => failure)
+  expect(String(error)).toContain("needs the user's choice first")
+  expect(String(error)).toContain("same language")
 })
 
 test("a report-only script runs end to end with ask:false", async () => {
@@ -73,6 +75,7 @@ test("the command turns the request into a workflow instruction", async () => {
   })
   expect(prompts).toHaveLength(1)
   expect(prompts[0].text).toContain("question tool")
+  expect(prompts[0].text).toContain("same language")
   expect(prompts[0].text).toContain("audit the repo")
   expect(prompts[0].files).toEqual([])
 })

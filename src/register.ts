@@ -11,6 +11,7 @@ Before calling it, ask the user with the question tool for (1) the default model
 concurrency and roles. Without model and concurrency this tool refuses to run, so the user's choice
 is always explicit. Pass ask:false only when the user already decided to use the configured defaults.
 It then shows the declared plan as a flow diagram and posts progress into the session as stages run.
+Phrase the question in the same language as the user's request.
 
 The script body is an async function. Declare the whole workflow first so it can be shown, then run it:
 - plan([{ id, agent?, role?, model?, deps?: [id] }])  declares stages; deps order them
@@ -85,6 +86,7 @@ export async function register(ctx: any) {
                 "(1) default model for subagents — offer a few enabled provider/model IDs, " +
                 "(2) max concurrent subagents 1-16, " +
                 '(3) optional per-role models as "role=provider/model" pairs. ' +
+                "Ask in the same language as the user's request. " +
                 "Then call workflow again with model, concurrency and roles. " +
                 "Pass ask:false only if the user already decided to use the defaults.",
             )
@@ -231,7 +233,8 @@ export async function register(ctx: any) {
               "Handle this request as a workflow: call the `workflow` tool once with a script that",
               "declares a plan([...]) of stages first, runs them with stage(), parallel() and run(),",
               "and reports a result that says what was verified and what was not.",
-              "First ask the user with the question tool: the default model for subagents (offer a",
+              "First ask the user with the question tool, in the same language as the request:",
+              "the default model for subagents (offer a",
               "few enabled provider/model IDs), the max concurrency (1-16) and optional per-role",
               'models ("role=provider/model" pairs). Then call workflow with model, concurrency and',
               "roles; it refuses to run without them. Check the report before answering.",
