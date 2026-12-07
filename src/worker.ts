@@ -1,0 +1,54 @@
+import { parentPort } from "node:worker_threads"
+import { runWorkflowScript } from "./sandbox"
+import { createStages } from "./stages"
+
+type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void }
+
+const pending = new Map<number, Pending>()
+let nextID = 1
+
+function call(method: string, args: unknown[]): Promise<any> {
+  const id = nextID++
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject })
+    parentPort?.postMessage({ type: "call", id, method, args })
+  })
+}
+
+const stages = createStages(
+  (prompt, options) => call("agent", [prompt, options]),
+  (event, stages) => parentPort?.postMessage({ type: "event", event, stages }),
+)
+
+parentPort?.on("message", async (message: any) => {
+  if (message?.type === "reply") {
+    const entry = pending.get(message.id)
+    if (!entry) return
+    pending.delete(message.id)
+    if (message.ok) entry.resolve(message.value)
+    else entry.reject(new Error(String(message.error)))
+    return
+  }
+  if (message?.type !== "run") return
+
+  try {
+    const result = await runWorkflowScript(message.script, {
+      agent: (prompt, options) => call("agent", [prompt, options]),
+      run: (command, options) => call("run", [command, options]),
+      plan: stages.plan,
+      stage: stages.stage,
+      log: (line) => parentPort?.postMessage({ type: "log", line }),
+    }, { filename: message.filename, concurrency: message.concurrency })
+    parentPort?.postMessage({ type: "done", result: jsonSafe(result) })
+  } catch (error) {
+    parentPort?.postMessage({ type: "error", message: error instanceof Error ? error.message : String(error) })
+  }
+})
+
+function jsonSafe(value: unknown): unknown {
+  try {
+    return JSON.parse(JSON.stringify(value))
+  } catch {
+    return String(value)
+  }
+}

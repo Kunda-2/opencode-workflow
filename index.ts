@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { askRunConfig, loadDefaults, parseRoles, type RunConfig } from "./src/ask"
 import { renderFlow, renderMermaid, renderStatus, type StageState } from "./src/diagram"
 import { createHost } from "./src/host"
-import { runWorkflowScript } from "./src/sandbox"
+import { runWorkflow } from "./src/runner"
 
 const DESCRIPTION = `Run a multi-agent workflow defined by a JavaScript script.
 
@@ -21,7 +21,7 @@ The script body is an async function. Declare the whole workflow first so it can
 - log(...), sleep(ms), console.log
 
 Model resolution: { model } > { role } > the user's answer. Roles are "role=provider/model" pairs
-the user sets in the form.
+the user sets in the form. Never call this tool from inside a stage or agent prompt: no nested workflows.
 
 Example:
 plan([
@@ -45,6 +45,7 @@ export default Plugin.define({
     const progressMessages = options.progressMessages !== false
     const keepSessions = options.keepSessions === true
     const shellTimeoutMs = numberOption(options.shellTimeoutMs, 120_000)
+    const runTimeoutMs = numberOption(options.runTimeoutMs, 30 * 60_000)
     const maxAgents = numberOption(options.maxAgents, 32)
     const maxCommands = numberOption(options.maxCommands, 200)
     const configuredRoles = isRoles(options.roles) ? options.roles : {}
@@ -90,11 +91,6 @@ export default Plugin.define({
             void ctx.session.synthetic({ sessionID: context.sessionID, text }).catch(() => {})
           }
 
-          const describe = (stages: StageState[]) => {
-            const done = stages.filter((stage) => stage.status === "done").length
-            return `workflow ${name}: ${done}/${stages.length} stages done, ${host.stats.agents} agent(s)`
-          }
-
           const host = createHost(ctx as any, {
             sessionID: context.sessionID,
             defaultAgent,
@@ -105,36 +101,47 @@ export default Plugin.define({
             maxAgents,
             maxCommands,
             signal: context.signal,
-            onLog: (line: string) => void context.progress?.({ status: line.slice(0, 200) }),
-            onEvent: (event) => {
-              if (event.type === "plan") {
-                post(
-                  [
-                    `workflow ${name} plan — model ${settings.model ?? "(agent default)"}, concurrency ${settings.concurrency}`,
-                    "",
-                    renderFlow(event.stages),
-                    "",
-                    "```mermaid",
-                    renderMermaid(event.stages),
-                    "```",
-                  ].join("\n"),
-                )
-              } else {
-                post(renderStatus(event.stages))
-              }
-              void context.progress?.({ status: describe(event.stages) })
-            },
           })
+
+          let stages: StageState[] = []
+          const describe = () => {
+            const done = stages.filter((stage) => stage.status === "done").length
+            return `workflow ${name}: ${done}/${stages.length} stages done, ${host.stats.agents} agent(s)`
+          }
 
           let result
           try {
-            result = await runWorkflowScript(input.script, host, {
+            result = await runWorkflow({
+              script: input.script,
               filename: `${name}.workflow.js`,
               concurrency: settings.concurrency,
+              timeoutMs: runTimeoutMs,
+              signal: context.signal,
+              host,
+              onLog: (line) => void context.progress?.({ status: line.slice(0, 200) }),
+              onEvent: (type, next) => {
+                stages = next
+                if (type === "plan") {
+                  post(
+                    [
+                      `workflow ${name} plan — model ${settings.model ?? "(agent default)"}, concurrency ${settings.concurrency}`,
+                      "",
+                      renderFlow(stages),
+                      "",
+                      "```mermaid",
+                      renderMermaid(stages),
+                      "```",
+                    ].join("\n"),
+                  )
+                } else {
+                  post(renderStatus(stages))
+                }
+                void context.progress?.({ status: describe() })
+              },
             })
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)
-            if (host.stages.length > 0) post(renderStatus(host.stages))
+            if (stages.length > 0) post(renderStatus(stages))
             throw new Error(
               `${name} failed after ${host.stats.agents} agent(s), ${host.stats.commands} command(s): ${message}`,
             )
@@ -145,8 +152,8 @@ export default Plugin.define({
             `${name}: ok in ${seconds}s, model ${settings.model ?? "(agent default)"}, ` +
             `concurrency ${settings.concurrency}, ${host.stats.agents} agent(s), ${host.stats.commands} command(s)`
           const diagram =
-            host.stages.length > 0
-              ? `\n\nplan:\n${renderFlow(host.stages)}\n\n\`\`\`mermaid\n${renderMermaid(host.stages)}\n\`\`\`\n\nstatus:\n${renderStatus(host.stages)}`
+            stages.length > 0
+              ? `\n\nplan:\n${renderFlow(stages)}\n\n\`\`\`mermaid\n${renderMermaid(stages)}\n\`\`\`\n\nstatus:\n${renderStatus(stages)}`
               : ""
           const report = stringifyReport(result.report)
           const tail = result.logs.length > 0 ? `\n\nlog:\n${result.logs.slice(-15).join("\n")}` : ""
@@ -170,7 +177,7 @@ export default Plugin.define({
               "and reports a result that says what was verified and what was not.",
               "The tool asks the user for model, concurrency and per-role models before it runs.",
               "Do not pass model/concurrency unless the user already stated them; check the report",
-              "before answering.",
+              "before answering. Do not call the workflow tool from inside a workflow stage.",
               "",
               "Request:",
               prompt.text,

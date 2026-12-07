@@ -1,0 +1,46 @@
+import { expect, test } from "bun:test"
+import { createStages } from "../src/stages"
+
+const reply = (text: string) => ({ sessionID: "ses", agent: "build", text, tokens: { input: 1, output: 2 }, cost: 0.1 })
+
+test("stages walk pending -> running -> done and keep the declared role", async () => {
+  const calls: Array<Record<string, unknown>> = []
+  const events: string[] = []
+  const stages = createStages(
+    async (_prompt, options) => {
+      calls.push(options)
+      return reply("ok")
+    },
+    (type, states) => events.push(`${type}:${states.map((stage) => `${stage.id}:${stage.status}`).join(",")}`),
+  )
+
+  stages.plan([
+    { id: "plan" },
+    { id: "review", role: "review", deps: ["plan"] },
+  ])
+  await stages.stage("plan", "go")
+  await stages.stage("review", "go")
+
+  expect(stages.stages.map((stage) => stage.status)).toEqual(["done", "done"])
+  expect(stages.stages[1].tokens).toEqual({ input: 1, output: 2 })
+  expect(calls[1].role).toBe("review")
+  expect(events[0]).toBe("plan:plan:pending,review:pending")
+  expect(events.at(-1)).toBe("stage:plan:done,review:done")
+})
+
+test("a stage cannot start before its dependencies finish", async () => {
+  const stages = createStages(async () => reply("ok"), () => {})
+  stages.plan([{ id: "a" }, { id: "b", deps: ["a"] }])
+  await expect(stages.stage("b", "go")).rejects.toThrow("before a finished")
+})
+
+test("an undeclared stage is rejected and a failing stage is marked failed", async () => {
+  const stages = createStages(async () => {
+    throw new Error("boom")
+  }, () => {})
+  stages.plan([{ id: "a" }])
+  await expect(stages.stage("nope", "go")).rejects.toThrow("not in the plan")
+  await stages.stage("a", "go").catch(() => {})
+  expect(stages.stages[0].status).toBe("failed")
+  expect(stages.stages[0].error).toBe("boom")
+})

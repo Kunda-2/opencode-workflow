@@ -3,6 +3,7 @@ import { createHost } from "../src/host"
 
 function makeCtx(messages?: Array<Record<string, unknown>>) {
   const created: Array<Record<string, unknown>> = []
+  const removed: string[] = []
   const ctx = {
     location: { directory: "/tmp" },
     permission: { assert: async () => {} },
@@ -17,10 +18,12 @@ function makeCtx(messages?: Array<Record<string, unknown>>) {
         messages ?? [
           { type: "assistant", content: [{ type: "text", text: "done" }], tokens: { input: 3, output: 4 }, cost: 0.5, time: { completed: 1 } },
         ],
-      remove: async () => {},
+      remove: async ({ sessionID }: { sessionID: string }) => {
+        removed.push(sessionID)
+      },
     },
   }
-  return { ctx: ctx as any, created }
+  return { ctx: ctx as any, created, removed }
 }
 
 const config = {
@@ -34,40 +37,45 @@ const config = {
   maxCommands: 4,
 }
 
-test("stages walk pending -> running -> done and use the declared role", async () => {
+test("agent() applies role then default model and removes the session", async () => {
+  const { ctx, created, removed } = makeCtx()
+  const host = createHost(ctx, config)
+
+  const byRole = await host.agent("review this", { role: "review" })
+  const byDefault = await host.agent("plain")
+  const byModel = await host.agent("override", { model: "x/y#fast", role: "review" })
+
+  expect(byRole.text).toBe("done")
+  expect(byDefault.tokens).toEqual({ input: 3, output: 4 })
+  expect(created[0].model).toEqual({ providerID: "p", id: "reasoner" })
+  expect(created[1].model).toEqual({ providerID: "p", id: "fast" })
+  expect(created[2].model).toEqual({ providerID: "x", id: "y", variant: "fast" })
+  expect(removed).toEqual(["ses_1", "ses_2", "ses_3"])
+  expect(byModel.cost).toBe(0.5)
+})
+
+test("an unknown role is an error before a session is created", async () => {
   const { ctx, created } = makeCtx()
-  const events: string[] = []
-  const host = createHost(ctx, {
-    ...config,
-    onEvent: (event) => events.push(event.stages.map((stage) => `${stage.id}:${stage.status}`).join(",")),
-  })
+  const host = createHost(ctx, config)
+  await expect(host.agent("x", { role: "typo" })).rejects.toThrow("unknown role")
+  expect(created).toHaveLength(0)
+})
 
-  host.plan([
-    { id: "plan" },
-    { id: "review", role: "review", deps: ["plan"] },
+test("a session that never completes is an error and is kept", async () => {
+  const { ctx, removed } = makeCtx([{ type: "user", text: "go" }])
+  const host = createHost(ctx, config)
+  const error = await host.agent("x").catch((failure: Error) => failure)
+  expect(String(error)).toContain("no completed reply")
+  expect(String(error)).toContain("session ses_1")
+  expect(removed).toEqual([])
+})
+
+test("a failed agent keeps its session and reports the provider error", async () => {
+  const { ctx, removed } = makeCtx([
+    { type: "assistant", content: [], error: { message: "Insufficient Balance" }, time: { completed: 1 } },
   ])
-  const result = await host.stage("plan", "go")
-  await host.stage("review", "go")
-
-  expect(result.text).toBe("done")
-  expect(host.stages.map((stage) => stage.status)).toEqual(["done", "done"])
-  expect(host.stages[1].tokens).toEqual({ input: 3, output: 4 })
-  expect(created[1].model).toEqual({ providerID: "p", id: "reasoner" })
-  expect(events[0]).toBe("plan:pending,review:pending")
-  expect(events.at(-1)).toBe("plan:done,review:done")
-})
-
-test("a stage cannot start before its dependencies finish", async () => {
-  const { ctx } = makeCtx()
-  const host = createHost(ctx, { ...config, onEvent: () => {} })
-  host.plan([{ id: "a" }, { id: "b", deps: ["a"] }])
-  expect(host.stage("b", "go")).rejects.toThrow("before a finished")
-})
-
-test("an undeclared stage and an unknown role are rejected", async () => {
-  const { ctx } = makeCtx()
-  const host = createHost(ctx, { ...config, onEvent: () => {} })
-  host.plan([{ id: "a" }])
-  expect(host.stage("nope", "go")).rejects.toThrow("not in the plan")
-  expect(host.stage("a", "go", { role: "typo" })).rejects.toThrow("unknown role")
+  const host = createHost(ctx, config)
+  const error = await host.agent("x").catch((failure: Error) => failure)
+  expect(String(error)).toContain("Insufficient Balance")
+  expect(removed).toEqual([])
 })

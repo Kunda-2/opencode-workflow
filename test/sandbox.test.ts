@@ -55,7 +55,7 @@ test("parallel keeps input order and respects the concurrency cap", async () => 
 
 test("host failures surface to the caller", async () => {
   const fake = host({ agent: async () => { throw new Error("agent exploded") } })
-  expect(runWorkflowScript(`await agent("x")`, fake)).rejects.toThrow("agent exploded")
+  await expect(runWorkflowScript(`await agent("x")`, fake)).rejects.toThrow("agent exploded")
 })
 
 test("host globals are absent inside the script", async () => {
@@ -64,5 +64,5 @@ test("host globals are absent inside the script", async () => {
 })
 
 test("a synchronous busy loop is cut off by the script timeout", async () => {
-  expect(runWorkflowScript(`while (true) {}`, host(), { timeoutMs: 100 })).rejects.toThrow()
+  await expect(runWorkflowScript(`while (true) {}`, host(), { timeoutMs: 100 })).rejects.toThrow()
 })

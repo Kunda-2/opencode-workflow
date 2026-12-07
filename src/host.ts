@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process"
-import { normalizeStages, type StageSpec, type StageState } from "./diagram"
-import type { AgentOptions, AgentResult, RunOptions, RunResult, WorkflowHost } from "./sandbox"
+import type { AgentOptions, AgentResult, RunOptions, RunResult } from "./sandbox"
 
 /** Minimal shape of the OpenCode plugin context; kept local so the plugin
  * needs no build-time dependency besides the runtime-provided module. */
@@ -28,21 +27,23 @@ export interface HostConfig {
   maxAgents: number
   maxCommands: number
   signal?: AbortSignal
-  onLog?: (line: string) => void
-  onEvent?: (event: { type: "plan" | "stage"; stages: StageState[] }) => void
 }
 
-export interface Host extends WorkflowHost {
-  stats: { agents: number; commands: number }
-  stages: StageState[]
+export interface HostStats {
+  agents: number
+  commands: number
+}
+
+export interface Host {
+  agent(prompt: string, options?: AgentOptions): Promise<AgentResult>
+  run(command: string, options?: RunOptions): Promise<RunResult>
+  stats: HostStats
 }
 
 const MAX_OUTPUT = 100_000
 
 export function createHost(ctx: PluginContext, config: HostConfig): Host {
-  const stats = { agents: 0, commands: 0 }
-  let stages: StageState[] = []
-  const emit = () => config.onEvent?.({ type: "stage", stages })
+  const stats: HostStats = { agents: 0, commands: 0 }
 
   const abort = () => {
     if (config.signal?.aborted) throw new Error("workflow aborted")
@@ -112,74 +113,27 @@ export function createHost(ctx: PluginContext, config: HostConfig): Host {
     return result
   }
 
-  const plan = (specs: StageSpec[]) => {
-    if (stages.length > 0) throw new Error("plan() can only be declared once per workflow")
-    stages = normalizeStages(specs).map((spec) => ({ ...spec, status: "pending" }))
-    config.onEvent?.({ type: "plan", stages })
-  }
-
-  const stage = async (id: string, prompt: string, options: AgentOptions = {}): Promise<AgentResult> => {
-    abort()
-    const current = stages.find((candidate) => candidate.id === id)
-    if (!current) {
-      const declared = stages.map((candidate) => candidate.id).join(", ") || "none"
-      throw new Error(`stage("${id}") is not in the plan (declared: ${declared})`)
-    }
-    const blocked = (current.deps ?? []).filter(
-      (dep) => stages.find((candidate) => candidate.id === dep)?.status !== "done",
-    )
-    if (blocked.length > 0) throw new Error(`stage "${id}" started before ${blocked.join(", ")} finished`)
-
-    const started = Date.now()
-    current.status = "running"
-    emit()
-    try {
-      const result = await agent(prompt, {
-        ...options,
-        agent: options.agent ?? current.agent,
-        model: options.model ?? current.model,
-        role: options.role ?? current.role,
-        title: options.title ?? `workflow: ${id}`,
-      })
-      current.status = "done"
-      current.durationMs = Date.now() - started
-      current.tokens = result.tokens
-      current.cost = result.cost
-      emit()
-      return result
-    } catch (error) {
-      current.status = "failed"
-      current.durationMs = Date.now() - started
-      current.error = error instanceof Error ? error.message : String(error)
-      emit()
-      throw error
-    }
-  }
-
   return {
     agent,
     run,
-    plan,
-    stage,
-    log: (line: string) => config.onLog?.(line),
     stats,
-    get stages() {
-      return stages
-    },
   }
 }
 
 /** `wait` can return at once when a prompt is queued but the agent has not
- * started yet, so retry briefly until a completed assistant message exists. */
+ * started yet, so retry until a completed assistant message exists. Missing
+ * completion is an error: the session is kept for inspection, never reported
+ * as a successful empty result. */
 async function collectResult(ctx: PluginContext, sessionID: string): Promise<Array<Record<string, any>>> {
+  const deadline = Date.now() + 3_000
   let messages: Array<Record<string, any>> = []
-  for (let attempt = 0; attempt < 10; attempt++) {
+  while (Date.now() < deadline) {
     await ctx.session.wait({ sessionID })
     messages = (await ctx.session.context({ sessionID })) as Array<Record<string, any>>
     if (messages.some((message) => message?.type === "assistant" && message?.time?.completed)) return messages
     await new Promise((resolve) => setTimeout(resolve, 200))
   }
-  return messages
+  throw new Error(`no completed reply after 3s (session ${sessionID})`)
 }
 
 function resolveModel(options: AgentOptions, config: HostConfig): string | undefined {
