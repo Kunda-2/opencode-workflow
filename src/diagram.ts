@@ -10,6 +10,7 @@ export type StageStatus = "pending" | "running" | "done" | "failed"
 
 export interface StageState extends StageSpec {
   status: StageStatus
+  cached?: boolean
   durationMs?: number
   tokens?: { input: number; output: number }
   cost?: number
@@ -102,9 +103,10 @@ export function renderStatus(stages: StageState[]): string {
   const failed = stages.filter((stage) => stage.status === "failed").length
   const head = `progress ${done + failed}/${stages.length}`
   const lines = stages.map((stage) => {
-    const bits = [MARK[stage.status], stage.id.padEnd(22), stage.agent ?? ""].filter(Boolean).join(" ")
+    const mark = stage.status === "done" && stage.cached ? "↺" : MARK[stage.status]
+    const bits = [mark, stage.id.padEnd(22), stage.agent ?? ""].filter(Boolean).join(" ")
     const stats = [
-      stage.status === "done" && stage.durationMs !== undefined ? `${(stage.durationMs / 1000).toFixed(1)}s` : "",
+      stage.cached ? "cached" : stage.status === "done" && stage.durationMs !== undefined ? `${(stage.durationMs / 1000).toFixed(1)}s` : "",
       stage.tokens && stage.tokens.output > 0 ? `${stage.tokens.output} out-tok` : "",
       stage.error ? `error: ${stage.error.slice(0, 80)}` : "",
     ]

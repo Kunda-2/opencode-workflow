@@ -1,6 +1,7 @@
 import { parseRoles, type RunConfig } from "./ask"
 import { renderFlow, renderMermaid, renderStatus, type StageState } from "./diagram"
 import { createHost } from "./host"
+import { clearJournal, journalKey, loadJournal, saveJournal } from "./journal"
 import { formatRun } from "./report"
 import { runWorkflow } from "./runner"
 const DESCRIPTION = `Run a multi-agent workflow defined by a JavaScript script.
@@ -62,6 +63,10 @@ export async function register(ctx: any) {
             ask: { type: "boolean", description: "false uses the configured defaults without requiring model/concurrency." },
             model: { type: "string", description: "The user's chosen default subagent model (provider/model)." },
             concurrency: { type: "integer", description: "The user's chosen max concurrent subagents (1-16)." },
+            resume: {
+              type: "boolean",
+              description: "Resume stages that finished in an earlier attempt of this exact script. Default true.",
+            },
             roles: {
               type: "string",
               description: 'The user\'s per-role models: "review=provider/model, plan=provider/model".',
@@ -85,6 +90,33 @@ export async function register(ctx: any) {
             )
           }
 
+          const runKey = journalKey({
+            name,
+            script: input.script,
+            model: input.model ?? stringOption(options.model),
+            concurrency: numberOption(input.concurrency ?? options.concurrency, 4),
+            roles,
+          })
+          const entry = input.resume === false ? undefined : await loadJournal(ctx.storage, runKey)
+          const results: Record<string, unknown> = { ...(entry?.results ?? {}) }
+          const resumed = Object.keys(results).length
+          // Writes are serialized so a late stage save cannot resurrect an entry
+          // after the final clear.
+          let writes: Promise<unknown> = Promise.resolve()
+          const persist = (status: "running" | "done" | "failed") => {
+            writes = writes.then(() =>
+              saveJournal(ctx.storage, {
+                key: runKey,
+                created: entry?.created ?? Date.now(),
+                name,
+                script: input.script,
+                status,
+                results: results as any,
+              }),
+            )
+            return writes
+          }
+
           const settings: RunConfig = {
             model: input.model ?? stringOption(options.model),
             concurrency: numberOption(input.concurrency ?? options.concurrency, 4),
@@ -92,7 +124,7 @@ export async function register(ctx: any) {
           }
 
           const post = (text: string) => {
-            if (!progressMessages) return
+            if (progressMode === "off") return
             void ctx.session.synthetic({ sessionID: context.sessionID, text }).catch(() => {})
           }
 
@@ -122,6 +154,11 @@ export async function register(ctx: any) {
               filename: `${name}.workflow.js`,
               concurrency: settings.concurrency,
               roles: Object.keys(settings.roles),
+              cached: results as any,
+              onStageResult: (id, result) => {
+                results[id] = result
+                persist("running")
+              },
               timeoutMs: runTimeoutMs,
               signal: context.signal,
               host,
@@ -151,11 +188,17 @@ export async function register(ctx: any) {
               },
             })
           } catch (error) {
+            await persist("failed")
             const message = error instanceof Error ? error.message : String(error)
             throw new Error(
               `${name} failed after ${host.stats.agents} agent(s), ${host.stats.commands} command(s): ${message}`,
             )
           }
+
+          // A finished run must not be resumed later with stale stage results.
+          await writes
+          await clearJournal(ctx.storage, runKey)
+          if (progressMode !== "off") post(renderStatus(stages))
 
           return {
             content: formatRun({
@@ -168,6 +211,7 @@ export async function register(ctx: any) {
               stages,
               logs: result.logs,
               report: result.report,
+              resumed,
             }),
           }
         },
@@ -206,6 +250,7 @@ interface WorkflowInput {
   script: string
   name?: string
   ask?: boolean
+  resume?: boolean
   model?: string
   concurrency?: number
   roles?: string

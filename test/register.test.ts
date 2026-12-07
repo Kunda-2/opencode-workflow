@@ -26,6 +26,11 @@ function fakeCtx(options: Record<string, unknown> = {}) {
       },
     },
     permission: { assert: async () => {} },
+    storage: {
+      get: async () => undefined,
+      set: async () => {},
+      remove: async () => {},
+    },
   }
   return { ctx: ctx as any, tools, commands, prompts }
 }

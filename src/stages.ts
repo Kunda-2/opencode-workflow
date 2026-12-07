@@ -9,11 +9,19 @@ export interface StageRuntime {
 
 /** Stage bookkeeping for one workflow: declared plan, dependency checks,
  * status transitions, and the events the caller renders. */
+export interface StageOptions {
+  knownRoles?: string[]
+  /** Results from a previous attempt of the same run, keyed by stage id. */
+  cached?: Record<string, AgentResult>
+  onResult?: (id: string, result: AgentResult) => void
+}
+
 export function createStages(
   runAgent: (prompt: string, options: AgentOptions) => Promise<AgentResult>,
   emit: (type: "plan" | "stage", stages: StageState[]) => void,
-  knownRoles: string[] = [],
+  options: StageOptions = {},
 ): StageRuntime {
+  const { knownRoles = [], cached = {}, onResult } = options
   let stages: StageState[] = []
 
   const plan = (specs: StageSpec[]) => {
@@ -38,6 +46,19 @@ export function createStages(
     )
     if (blocked.length > 0) throw new Error(`stage "${id}" started before ${blocked.join(", ")} finished`)
 
+    // The run is identified by its script, so a cached stage means this exact
+    // stage already finished in an earlier attempt.
+    const previous = cached[id]
+    if (previous) {
+      current.status = "done"
+      current.cached = true
+      current.durationMs = 0
+      current.tokens = previous.tokens
+      current.cost = previous.cost
+      emit("stage", stages)
+      return previous
+    }
+
     const started = Date.now()
     current.status = "running"
     emit("stage", stages)
@@ -54,6 +75,7 @@ export function createStages(
       current.tokens = result.tokens
       current.cost = result.cost
       emit("stage", stages)
+      onResult?.(id, result)
       return result
     } catch (error) {
       current.status = "failed"

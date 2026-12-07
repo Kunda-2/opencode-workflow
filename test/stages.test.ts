@@ -12,7 +12,7 @@ test("stages walk pending -> running -> done and keep the declared role", async 
       return reply("ok")
     },
     (type, states) => events.push(`${type}:${states.map((stage) => `${stage.id}:${stage.status}`).join(",")}`),
-    ["review"],
+    { knownRoles: ["review"] },
   )
 
   stages.plan([
@@ -55,4 +55,33 @@ test("a plan can only be declared once", () => {
   const stages = createStages(async () => reply("ok"), () => {})
   stages.plan([{ id: "a" }])
   expect(() => stages.plan([{ id: "b" }])).toThrow("only be declared once")
+})
+
+test("a cached stage is not run and is marked as cached", async () => {
+  let calls = 0
+  const stored = { sessionID: "ses_old", agent: "build", text: "from journal", tokens: { input: 7, output: 8 }, cost: 0.25 }
+  const stages = createStages(
+    async () => {
+      calls += 1
+      return reply("fresh")
+    },
+    () => {},
+    { cached: { a: stored }, onResult: () => {} },
+  )
+  stages.plan([{ id: "a" }, { id: "b" }])
+  const result = await stages.stage("a", "go")
+  await stages.stage("b", "go")
+
+  expect(result.text).toBe("from journal")
+  expect(calls).toBe(1)
+  expect(stages.stages[0]).toMatchObject({ status: "done", cached: true, tokens: { input: 7, output: 8 } })
+  expect(stages.stages[1].cached).toBeUndefined()
+})
+
+test("finished stages are reported to the journal callback", async () => {
+  const results: Array<[string, string]> = []
+  const stages = createStages(async () => reply("done"), () => {}, { onResult: (id, result) => results.push([id, result.text]) })
+  stages.plan([{ id: "a" }])
+  await stages.stage("a", "go")
+  expect(results).toEqual([["a", "done"]])
 })

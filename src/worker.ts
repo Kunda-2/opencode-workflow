@@ -29,7 +29,11 @@ parentPort?.on("message", async (message: any) => {
   const stages = createStages(
     (prompt, options) => call("agent", [prompt, options]),
     (event, states) => parentPort?.postMessage({ type: "event", event, stages: states }),
-    Array.isArray(message.roles) ? message.roles : [],
+    {
+      knownRoles: Array.isArray(message.roles) ? message.roles : [],
+      cached: (message.cached ?? {}) as Record<string, any>,
+      onResult: (id, result) => parentPort?.postMessage({ type: "stage-result", id, result }),
+    },
   )
 
   try {

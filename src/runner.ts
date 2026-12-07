@@ -7,6 +7,8 @@ export interface RunnerOptions {
   filename?: string
   concurrency: number
   roles: string[]
+  cached?: Record<string, unknown>
+  onStageResult?: (id: string, result: unknown) => void
   timeoutMs: number
   signal?: AbortSignal
   host: Pick<WorkflowHost, "agent" | "run">
@@ -58,6 +60,10 @@ export function runWorkflow(options: RunnerOptions): Promise<ScriptResult> {
         options.onEvent?.(message.event as "plan" | "stage", message.stages as StageState[])
         return
       }
+      if (message?.type === "stage-result") {
+        options.onStageResult?.(String(message.id), message.result)
+        return
+      }
       if (message?.type === "log") {
         options.onLog?.(String(message.line))
         return
@@ -80,6 +86,7 @@ export function runWorkflow(options: RunnerOptions): Promise<ScriptResult> {
       filename: options.filename,
       concurrency: options.concurrency,
       roles: options.roles,
+      cached: options.cached ?? {},
     })
   })
 }

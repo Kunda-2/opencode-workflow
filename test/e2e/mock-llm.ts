@@ -14,8 +14,12 @@ export interface MockLLM {
   stop(): void
 }
 
-export function startMockLLM(): MockLLM {
+export function startMockLLM(options: { failStageOnce?: boolean } = {}): MockLLM {
   const requests: any[] = []
+  // Fails the second stage for the whole first parent run, so the retries do not
+  // mask it and a rerun has to resume from the journal.
+  let parentRuns = 0
+  let failStageTwo = false
 
   const server = Bun.serve({
     port: 0,
@@ -31,12 +35,20 @@ export function startMockLLM(): MockLLM {
       const userText = lastUserText(body)
 
       if (userText.includes("STAGE_TASK")) {
+        if (failStageTwo && userText.includes("STAGE_TASK two")) {
+          return new Response("mock stage failure", { status: 400 })
+        }
         return sse([chunk({ role: "assistant", content: "CHILD_OUTPUT" }, null), chunk({}, "stop")])
+      }
+      if (isTitleRequest(body)) {
+        return sse([chunk({ role: "assistant", content: "mock title" }, null), chunk({}, "stop")])
       }
       if (hasToolResult(body)) {
         return sse([chunk({ role: "assistant", content: "WORKFLOW_FINISHED: ok" }, null), chunk({}, "stop")])
       }
 
+      parentRuns += 1
+      failStageTwo = options.failStageOnce === true && parentRuns === 1
       const parallel = /parallel/i.test(userText)
       const script = parallel
         ? [
@@ -81,6 +93,11 @@ function lastUserText(body: any): string {
     if (Array.isArray(content)) return content.map((part: any) => part?.text ?? "").join("\n")
   }
   return ""
+}
+
+function isTitleRequest(body: any): boolean {
+  const system = (body?.messages ?? []).find((message: any) => message?.role === "system")
+  return JSON.stringify(system?.content ?? "").includes("You name conversations")
 }
 
 function hasToolResult(body: any): boolean {

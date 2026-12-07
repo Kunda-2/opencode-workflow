@@ -38,6 +38,8 @@ Config reloads live; no restart needed. Verify with any session: the model shoul
    when the run ends. `progressMessages: "all"` posts every transition too — but those messages land in
    the caller's context as user messages, so the default keeps it to two.
 4. **Report.** The tool returns the plan, the final status table and `report(value)` to the model.
+5. **Resume.** A failed run keeps a journal of finished stages; running the same script again skips
+   them (`↺ cached`) and only re-runs what did not finish.
 
 ## Script API
 
@@ -119,13 +121,27 @@ report({
 - The tool blocks until the workflow finishes. Long workflows hold the calling turn; progress is visible
   in the session while it runs.
 
+## Resume
+
+Each run is keyed by `sha256(name + script + model + concurrency + roles)`. Finished stages are written to the
+plugin's durable storage after every stage, so:
+
+- the same script with the same settings resumes: finished stages are reused, their prompts are not sent again;
+- a changed script, model or concurrency starts from scratch;
+- a successful run clears its entry; a failed or interrupted run keeps it for seven days;
+- `resume: false` forces a fresh run without touching the journal.
+
+Resume assumes a stage's result depends only on its prompt. That holds for review/analysis stages, not for
+stages that write files or read moving state — set `resume: false` for those.
+
 ## Limits
 
 - The script runs in a worker thread (so a runaway loop cannot freeze the server) inside a `node:vm`
   context that keeps `process`, `require` and `import` out — but that is **not a security boundary**.
   Treat scripts as trusted code (they are written by the agent you are already trusting).
 - The worker is terminated on `runTimeoutMs` (default 30 min) or when the tool call is interrupted.
-- No persistence or resume: a killed session kills the run. Progress lives in the session timeline and in
+- Resume replays only stages that finished. A killed run also needs the caller to issue the same script
+  again; there is no background runner that restarts itself. Progress lives in the session timeline and in
   the tool progress line; there is no status file to poll from another process.
 - No shell-free file access; use `run()`.
 - Retries and typed results are the script's job, not the plugin's.

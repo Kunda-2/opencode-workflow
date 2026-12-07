@@ -19,8 +19,8 @@ interface RunResult {
 }
 
 /** Runs a real `opencode run --standalone` against a private config and data dir. */
-async function runOpencode(mockURL: string, message: string): Promise<RunResult> {
-  const root = mkdtempSync(join(tmpdir(), "owf-e2e-"))
+async function runOpencode(mockURL: string, message: string, reuseRoot?: string): Promise<RunResult & { root: string }> {
+  const root = reuseRoot ?? mkdtempSync(join(tmpdir(), "owf-e2e-"))
   const config = join(root, "config", "opencode")
   const work = join(root, "work")
   mkdirSync(config, { recursive: true })
@@ -69,7 +69,7 @@ async function runOpencode(mockURL: string, message: string): Promise<RunResult>
   const output = (await new Response(child.stdout).text()) + (await new Response(child.stderr).text())
   const code = await child.exited
   clearTimeout(timer)
-  return { code, output }
+  return { code, output, root }
 }
 
 const skip = OPENCODE ? false : "opencode binary is not on PATH"
@@ -135,3 +135,28 @@ test(
 )
 
 if (skip) test.skip("e2e needs the opencode binary", () => {})
+
+test(
+  "a failed run resumes and skips the stages that already finished",
+  async () => {
+    mock = startMockLLM({ failStageOnce: true })
+    const first = await runOpencode(mock.url, "run the audit")
+
+    expect(first.output).toContain("e2e failed after")
+    const firstChildren = mock.requests.filter(isChildCall).map((body) => JSON.stringify(body))
+    expect(firstChildren.filter((text) => text.includes("STAGE_TASK one"))).toHaveLength(1)
+    expect(firstChildren.filter((text) => text.includes("STAGE_TASK two"))).toHaveLength(1)
+
+    const second = await runOpencode(mock.url, "run the audit", first.root)
+    expect(second.output).toContain("e2e: ok in")
+    expect(second.output).toContain("resumed 1 stage(s)")
+    expect(second.output).toContain("cached")
+    expect(second.output).toContain("WORKFLOW_FINISHED: ok")
+
+    const allChildren = mock.requests.filter(isChildCall).map((body) => JSON.stringify(body))
+    // stage one stayed cached; only stage two ran again
+    expect(allChildren.filter((text) => text.includes("STAGE_TASK one"))).toHaveLength(1)
+    expect(allChildren.filter((text) => text.includes("STAGE_TASK two"))).toHaveLength(2)
+  },
+  180_000,
+)
