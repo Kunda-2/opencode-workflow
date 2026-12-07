@@ -1,0 +1,10 @@
+{
+  "name": "opencode-workflow",
+  "version": "0.1.0",
+  "description": "Scriptable multi-agent workflows for OpenCode: a `workflow` tool that runs a JS script driving subagent sessions.",
+  "type": "module",
+  "scripts": {
+    "test": "bun test"
+  },
+  "license": "MIT"
+}

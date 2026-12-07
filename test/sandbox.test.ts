@@ -1,0 +1,66 @@
+import { expect, test } from "bun:test"
+import { runWorkflowScript, type WorkflowHost } from "../src/sandbox"
+
+function host(overrides: Partial<WorkflowHost> = {}): WorkflowHost & { lines: string[] } {
+  const lines: string[] = []
+  return {
+    lines,
+    agent: async (prompt) => ({ sessionID: "ses_test", agent: "build", text: `reply:${prompt}`, tokens: { input: 0, output: 0 }, cost: 0 }),
+    run: async () => ({ code: 0, stdout: "", stderr: "" }),
+    log: (line) => lines.push(line),
+    ...overrides,
+  }
+}
+
+test("report() becomes the result and logs are captured", async () => {
+  const fake = host()
+  const result = await runWorkflowScript(
+    `log("step", { n: 1 })
+     console.log("from console")
+     report({ ok: true })`,
+    fake,
+  )
+  expect(result.report).toEqual({ ok: true })
+  expect(result.logs).toEqual(['step {"n":1}', "from console"])
+  expect(fake.lines).toHaveLength(2)
+})
+
+test("a returned value is the result when report() is not called", async () => {
+  const result = await runWorkflowScript(`return 1 + 1`, host())
+  expect(result.report).toBe(2)
+})
+
+test("parallel keeps input order and respects the concurrency cap", async () => {
+  let running = 0
+  let peak = 0
+  const fake = host({
+    agent: async (prompt) => {
+      running += 1
+      peak = Math.max(peak, running)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      running -= 1
+      return { sessionID: prompt, agent: "build", text: prompt, tokens: { input: 0, output: 0 }, cost: 0 }
+    },
+  })
+  const result = await runWorkflowScript(
+    `const results = await parallel(["a", "b", "c", "d", "e"], (item) => agent(item), { concurrency: 2 })
+     report(results.map((r) => r.text))`,
+    fake,
+  )
+  expect(result.report).toEqual(["a", "b", "c", "d", "e"])
+  expect(peak).toBe(2)
+})
+
+test("host failures surface to the caller", async () => {
+  const fake = host({ agent: async () => { throw new Error("agent exploded") } })
+  expect(runWorkflowScript(`await agent("x")`, fake)).rejects.toThrow("agent exploded")
+})
+
+test("host globals are absent inside the script", async () => {
+  const result = await runWorkflowScript(`report({ process: typeof process, require: typeof require })`, host())
+  expect(result.report).toEqual({ process: "undefined", require: "undefined" })
+})
+
+test("a synchronous busy loop is cut off by the script timeout", async () => {
+  expect(runWorkflowScript(`while (true) {}`, host(), { timeoutMs: 100 })).rejects.toThrow()
+})
