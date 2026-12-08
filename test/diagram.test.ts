@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { normalizeStages, renderFlow, renderMermaid, renderStatus, type StageState } from "../src/diagram"
+import { normalizeStages, renderChart, renderFlow, renderMermaid, renderStatus, type StageState } from "../src/diagram"
 
 const staged = (): StageState[] =>
   normalizeStages([
@@ -50,4 +50,28 @@ test("status lines carry the mark, timing and errors", () => {
   expect(status).toContain("1.5s")
   expect(status).toContain("▶ a")
   expect(status).toContain("error: boom")
+})
+
+test("a stage summary is shown next to the stage in the flow and mermaid", () => {
+  const stages = normalizeStages([{ id: "plan", agent: "build", summary: "列出调研维度" }]).map((spec) => ({
+    ...spec,
+    status: "pending" as const,
+  }))
+  expect(renderFlow(stages)).toBe("plan (build) — 列出调研维度")
+  expect(renderMermaid(stages)).toContain('"plan (build) — 列出调研维度"')
+})
+
+test("the chart draws a box row per level, siblings side by side, arrows between", () => {
+  const chart = renderChart([
+    { id: "plan", summary: "定框架" },
+    { id: "a", summary: "第一路", deps: ["plan"] },
+    { id: "b", summary: "第二路", deps: ["plan"] },
+    { id: "synth", deps: ["a", "b"] },
+  ])
+  const lines = chart.split("\n")
+  expect(lines[0].trim()).toStartWith("┌")
+  expect(lines.find((line) => line.includes("│ a ") && line.includes("│ b "))).toBeTruthy()
+  expect(chart.split("▼")).toHaveLength(4) // three arrows
+  expect(chart).toContain("定框架")
+  expect(chart).toContain("│ synth")
 })

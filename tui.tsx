@@ -22,13 +22,20 @@ function secs(ms: number | undefined): string {
   return ms === undefined || ms === null ? "" : `${(ms / 1000).toFixed(1)}s`
 }
 
+/** renderFlow puts nothing or `  [joins ...]` after the label, so an id that
+ * prefixes another id (`a` / `a2`) must not claim the longer line. */
+function isStageLine(rest: string, stage: RunSnapshot["stages"][number]): boolean {
+  const text = label(stage as any)
+  return rest === text || rest.startsWith(`${text}  [joins`)
+}
+
 /** The dependency tree with a status mark in front of every stage. */
-function tree(stages: RunSnapshot["stages"], picked: number): string[] {
+export function tree(stages: RunSnapshot["stages"], picked: number): string[] {
   const states = stages.map((stage) => ({ ...stage, status: stage.status }))
   return renderFlow(states as any).split("\n").map((line) => {
     const prefix = /^([│├└─ ]*)/.exec(line)?.[0] ?? ""
     const rest = line.slice(prefix.length)
-    const index = stages.findIndex((stage) => rest.startsWith(label(stage as any)))
+    const index = stages.findIndex((stage) => isStageLine(rest, stage))
     const stage = stages[index]
     const mark = stage ? (stage.cached ? "↺" : (MARK[stage.status] ?? "○")) : " "
     const cursor = index === picked ? "▸" : " "
@@ -52,7 +59,7 @@ export default Plugin.define({
         setRuns((previous) => ({ ...previous, [run.sessionID]: run }))
         setSelected(0)
         if ((run.status === "planned" || run.status === "running") && run.sessionID === activeSession) {
-          context.ui.panel.open(PANEL)
+          openPanelKeepingFocus()
         }
       } catch {
         // a malformed snapshot must not break the TUI
@@ -86,13 +93,14 @@ export default Plugin.define({
               ? "cached"
               : secs(stage.durationMs)
         out.push(`▸ ${stage.id}  ${[stage.agent ?? "build", stage.role ?? stage.model ?? "", waits].filter(Boolean).join(" · ")}`)
+        if (stage.summary) out.push(`  ${stage.summary}`)
         out.push(`  ${HEAD[stage.status] ?? stage.status}${time ? ` · ${time}` : ""}${stage.tokens?.output ? ` · ${stage.tokens.output} tok` : ""}`)
         if (stage.error) out.push(`  ${stage.error.slice(0, 60)}`)
       } else {
         out.push("（没有阶段）")
       }
       out.push("")
-      out.push("↑↓ 选择 · Enter 查看子会话 · Esc 关闭 · /workflow-panel 重新打开")
+      out.push("点击上方状态条或 /workflow-panel 打开 · 聚焦后 ↑↓ 选择 · Enter 查看子会话 · Esc 关闭")
       return out
     }
 
@@ -121,7 +129,16 @@ export default Plugin.define({
         `${head()}${run()?.name ?? ""} ${dots(finished(), run()?.stages?.length ?? 0)} ${finished()}/${run()?.stages?.length ?? 0}${runningID() ? ` · ${runningID()}` : ""}`
       return (
         <Show when={active()}>
-          <text fg={fg("muted")}>{line()}</text>
+          <text
+            fg={fg("muted")}
+            onMouseDown={(event: any) => {
+              // Do not let the click bubble to the composer and pull the focus back out of the panel.
+              event?.stopPropagation?.()
+              togglePanel()
+            }}
+          >
+            {line()}
+          </text>
         </Show>
       )
     }
@@ -131,9 +148,14 @@ export default Plugin.define({
       render: (input: any) => <Strip sessionID={input?.sessionID} />,
     })
 
+    // The host re-delivers the slot input on every focus change; the panel keys read it when pressed.
+    let panelInput: any
     const unregisterPanel = context.ui.slot({
       append: "session.panel",
-      render: (panel: any) => (panel?.name === PANEL ? <Panel panel={panel} /> : <box />),
+      render: (panel: any) => {
+        panelInput = panel
+        return panel?.name === PANEL ? <Panel panel={panel} /> : <box />
+      },
     })
 
     const panelOpen = () => {
@@ -145,32 +167,60 @@ export default Plugin.define({
       const stages = Array.isArray(run?.stages) ? run!.stages : []
       return stages[Math.min(selected(), stages.length - 1)]
     }
+    /** /workflow-panel gives the panel the keyboard, also when it is already showing: the host
+     * only focuses a panel as it opens. */
     const openPanel = () => {
       const opened = context.ui.panel.open(PANEL)
       if (opened === false) context.ui.toast.show({ message: "先打开一个会话", variant: "warning" })
+      else panelInput?.focus?.()
       return opened
     }
+    /** Opening a panel moves the keyboard focus into it. A panel opened by a workflow event must
+     * leave the composer focused, or typing and Enter stop working the moment a plan appears. */
+    const openPanelKeepingFocus = () => {
+      const focused = context.renderer.currentFocusedRenderable
+      if (!context.ui.panel.open(PANEL)) return
+      if (focused) context.renderer.focusRenderable(focused)
+    }
+    /** The status strip is the other way in: a click on it toggles the panel. */
+    const togglePanel = () => (panelOpen() ? void context.ui.panel.close?.() : void openPanel())
+    /** The panel owns Enter, the arrows and Escape only while the host has focused it. */
+    const panelFocused = () => panelOpen() && panelInput?.name === PANEL && panelInput.focused === true
 
+    /** These bindings live in a global layer, so every `run` must return false when it does
+     * not handle the key ("Return false to continue"): anything else swallows the key
+     * everywhere — Enter never reached the composer and Escape never closed a dialog. */
     const unregisterKeys = context.keymap.layer(() => ({
       mode: "global",
       commands: [
-        { id: "workflow.panel.down", bind: "down", run: () => void (panelOpen() && setSelected((i) => i + 1)) },
-        { id: "workflow.panel.up", bind: "up", run: () => void (panelOpen() && setSelected((i) => Math.max(0, i - 1))) },
+        { id: "workflow.panel.down", bind: "down", run: () => (panelFocused() ? void setSelected((i) => i + 1) : false) },
+        { id: "workflow.panel.up", bind: "up", run: () => (panelFocused() ? void setSelected((i) => Math.max(0, i - 1)) : false) },
         {
           id: "workflow.panel.open",
           bind: "return",
           run: () => {
-            if (!panelOpen()) return
+            if (!panelFocused()) return false
             const stage = currentStage()
             if (!stage?.sessionID) {
               context.ui.toast.show({ message: `阶段 ${stage?.id ?? ""} 还没有可查看的会话`, variant: "info" })
               return
             }
-            context.ui.panel.close?.()
-            context.ui.router.navigate({ type: "session", sessionID: stage.sessionID })
+            // Navigate first; keep the panel on failure so a missing or pruned
+            // session never closes the panel and leaves only an error toast.
+            try {
+              const result = context.ui.router.navigate({ type: "session", sessionID: stage.sessionID }) as unknown
+              if (result && typeof (result as Promise<unknown>).then === "function") {
+                void (result as Promise<unknown>).then(
+                  () => context.ui.panel.close?.(),
+                  () => context.ui.toast.show({ message: "会话不可用（可能已被清理）", variant: "warning" }),
+                )
+              }
+            } catch {
+              context.ui.toast.show({ message: "会话不可用（可能已被清理）", variant: "warning" })
+            }
           },
         },
-        { id: "workflow.panel.close", bind: "escape", run: () => void (panelOpen() && context.ui.panel.close?.()) },
+        { id: "workflow.panel.close", bind: "escape", run: () => (panelFocused() ? void context.ui.panel.close?.() : false) },
         {
           id: "workflow.panel",
           title: "工作流面板",

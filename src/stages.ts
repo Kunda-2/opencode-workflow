@@ -58,6 +58,7 @@ export function createStages(
       current.durationMs = 0
       current.tokens = previous.tokens
       current.cost = previous.cost
+      current.sessionID = previous.sessionID
       emit("stage", stages)
       return previous
     }
@@ -68,6 +69,7 @@ export function createStages(
     try {
       const result = await runAgent(prompt, {
         ...options,
+        stageID: id,
         agent: options.agent ?? current.agent,
         model: options.model ?? current.model,
         role: options.role ?? current.role,

@@ -19,10 +19,12 @@ export interface JournalStore {
 const PREFIX = "runs/"
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 
-/** A run is identified by the script and the settings that shape its prompts,
- * so a rerun resumes the same plan and a changed script starts fresh. */
+/** A run is identified by the script, the plan and the settings that shape its
+ * prompts, so a rerun resumes the same plan and a changed script or plan starts
+ * fresh (a cached stage is reused by id, so a changed stage must not hit it). */
 export function journalKey(parts: {
   name: string
+  plan: unknown[]
   script: string
   model?: string
   concurrency: number

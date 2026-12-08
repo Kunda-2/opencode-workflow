@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import { normalizeModel } from "./ask"
 import type { AgentOptions, AgentResult, RunOptions, RunResult } from "./sandbox"
 
 /** Minimal shape of the OpenCode plugin context; kept local so the plugin
@@ -28,6 +29,8 @@ export interface HostConfig {
   maxAgents: number
   maxCommands: number
   agentTimeoutMs: number
+  /** Called with every session id this host creates, for session retention. */
+  onSession?: (sessionID: string, stageID?: string) => void
   signal?: AbortSignal
 }
 
@@ -75,14 +78,32 @@ export function createHost(ctx: PluginContext, config: HostConfig): Host {
       location: { directory: ctx.location.directory },
     })
 
+    // Expose the id before the run finishes: the panel can open a running stage
+    // and the session index can prune it later. `stageID` is a string because
+    // options cross a structured-clone boundary; the callback itself stays here.
+    config.onSession?.(session.id, options.stageID)
+
     try {
       await ctx.session.prompt({ sessionID: session.id, text: prompt })
+      // One flag per call: once the deadline or the abort wins, the polling
+      // coroutine left behind must stop instead of spinning until exit.
+      const live = { value: true }
       const messages = await withDeadline(
-        collectResult(ctx, session.id),
+        collectResult(ctx, session.id, live),
         config.agentTimeoutMs || 600_000,
         config.signal,
-        () => void ctx.session.interrupt({ sessionID: session.id, resume: false }).catch(() => {}),
+        () => {
+          // An older runtime without interrupt must still time out, not throw
+          // out of the timer and leave the promise unsettled.
+          try {
+            const interrupted = ctx.session.interrupt?.({ sessionID: session.id, resume: false })
+            if (interrupted && typeof interrupted.catch === "function") interrupted.catch(() => {})
+          } catch {
+            // the session is kept for inspection anyway
+          }
+        },
         session.id,
+        live,
       )
       const result = readResult(messages, agentID, session.id)
       if (!options.keep && !config.keepSessions) {
@@ -136,6 +157,7 @@ async function withDeadline(
   signal: AbortSignal | undefined,
   onExpire: () => void,
   sessionID: string,
+  live: { value: boolean },
 ): Promise<Array<Record<string, any>>> {
   let timer: ReturnType<typeof setTimeout> | undefined
   let onAbort: (() => void) | undefined
@@ -146,37 +168,49 @@ async function withDeadline(
     }, timeoutMs)
   })
   const aborted = new Promise<never>((_, reject) => {
-    onAbort = () => reject(new Error("workflow aborted"))
+    onAbort = () => {
+      onExpire()
+      reject(new Error("workflow aborted"))
+    }
     signal?.addEventListener("abort", onAbort, { once: true })
+    if (signal?.aborted) onAbort()
   })
   try {
     return await Promise.race([work, expire, aborted])
   } finally {
+    live.value = false
     if (timer) clearTimeout(timer)
     if (onAbort) signal?.removeEventListener("abort", onAbort)
   }
 }
 
 /** `wait` can return at once when a prompt is queued but the agent has not
- * started yet, so retry until a completed assistant message exists. Missing
- * completion is an error: the session is kept for inspection, never reported
- * as a successful empty result. */
-async function collectResult(ctx: PluginContext, sessionID: string): Promise<Array<Record<string, any>>> {
-  const deadline = Date.now() + 3_000
-  let messages: Array<Record<string, any>> = []
-  while (Date.now() < deadline) {
+ * started yet, so retry until a completed assistant message exists. The outer
+ * withDeadline owns the timeout (and the abort); an inner deadline here would
+ * fail a slow-starting but healthy subagent before agentTimeoutMs. Missing
+ * completion surfaces as that timeout error, never as a successful empty result. */
+async function collectResult(
+  ctx: PluginContext,
+  sessionID: string,
+  live: { value: boolean },
+): Promise<Array<Record<string, any>>> {
+  while (live.value) {
     await ctx.session.wait({ sessionID })
-    messages = (await ctx.session.context({ sessionID })) as Array<Record<string, any>>
+    if (!live.value) return []
+    const messages = (await ctx.session.context({ sessionID })) as Array<Record<string, any>>
     if (messages.some((message) => message?.type === "assistant" && message?.time?.completed)) return messages
-    await new Promise((resolve) => setTimeout(resolve, 200))
+    // `wait` can return before a queued prompt starts: yield so a session that
+    // never emits completion cannot spin this loop until agentTimeoutMs.
+    await new Promise((resolve) => setTimeout(resolve, 100))
   }
-  throw new Error(`no completed reply after 3s (session ${sessionID})`)
+  return []
 }
 
 function resolveModel(options: AgentOptions, config: HostConfig): string | undefined {
   if (options.model) return options.model
   if (options.role) {
-    const model = config.roles[options.role]
+    // Own property only: a role named "toString" is not a configured model.
+    const model = Object.hasOwn(config.roles, options.role) ? config.roles[options.role] : undefined
     if (!model) {
       const known = Object.keys(config.roles).join(", ") || "none configured"
       throw new Error(`unknown role "${options.role}" (${known})`)
@@ -188,7 +222,7 @@ function resolveModel(options: AgentOptions, config: HostConfig): string | undef
 
 function parseModel(model?: string): { providerID: string; id: string; variant?: string } | undefined {
   if (!model) return undefined
-  const [ref, variant] = model.split("#", 2)
+  const [ref, variant] = normalizeModel(model).split("#", 2)
   const slash = ref.indexOf("/")
   if (slash < 1) throw new Error(`model must be "provider/model": ${model}`)
   return { providerID: ref.slice(0, slash), id: ref.slice(slash + 1), ...(variant ? { variant } : {}) }

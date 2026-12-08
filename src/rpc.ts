@@ -43,6 +43,7 @@ export interface RunSnapshot {
   agents: number
   stages: Array<{
     id: string
+    summary?: string
     agent?: string
     role?: string
     model?: string

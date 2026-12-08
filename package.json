@@ -4,7 +4,7 @@
   "description": "Scriptable multi-agent workflows for OpenCode: a `workflow` tool that runs a JS script driving subagent sessions.",
   "type": "module",
   "scripts": {
-    "test": "bun test 2>/dev/null || bun test",
+    "test": "bun test",
     "test:unit": "bun test test/*.test.ts",
     "test:e2e": "bun test test/e2e"
   },

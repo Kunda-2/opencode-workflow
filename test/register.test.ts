@@ -1,11 +1,17 @@
-import { expect, test } from "bun:test"
-import { register } from "../src/register"
+import { expect, mock, test } from "bun:test"
+
+// The host's plugin modules are not installed here, so replace them with inert
+// stand-ins before register() loads its optional RPC contract.
+mock.module("@opencode/plugin/rpc", () => ({ Rpc: { define: (definition: unknown) => definition } }))
+
+const { register } = await import("../src/register")
 
 function fakeCtx(options: Record<string, unknown> = {}) {
   const tools: Array<Record<string, any>> = []
   const commands: Array<Record<string, any>> = []
   const prompts: Array<Record<string, unknown>> = []
   const posted: string[] = []
+  const rpc: Array<{ state: (input: { sessionID: string }) => Promise<{ run: string }> }> = []
   const ctx = {
     options,
     location: { directory: "/tmp" },
@@ -29,13 +35,19 @@ function fakeCtx(options: Record<string, unknown> = {}) {
       },
     },
     permission: { assert: async () => {} },
+    rpc: {
+      register: async (_definition: unknown, handlers: (typeof rpc)[number]) => {
+        rpc.push(handlers)
+        return { events: { emit: async () => false } }
+      },
+    },
     storage: {
       get: async () => undefined,
       set: async () => {},
       remove: async () => {},
     },
   }
-  return { ctx: ctx as any, tools, commands, prompts, posted }
+  return { ctx: ctx as any, tools, commands, prompts, posted, rpc }
 }
 
 const context = { sessionID: "ses_parent", progress: () => {} }
@@ -59,6 +71,24 @@ test("workflow_plan refuses to run until the user's model and concurrency are gi
   await expect(tool(tools, "workflow_plan").execute({ plan: [{ id: "a" }] }, context)).rejects.toThrow(
     "needs the user's choice first",
   )
+})
+
+test("the ask error carries the plan so the question can explain it", async () => {
+  const { ctx, tools } = fakeCtx()
+  await register(ctx)
+  const error = await tool(tools, "workflow_plan")
+    .execute(
+      { plan: [{ id: "scope", summary: "定调研框架" }, { id: "review", deps: ["scope"] }] },
+      context,
+    )
+    .catch((caught: Error) => caught)
+  // the compact chart (ids only, so it fits a question) and the verbatim instruction are what matter
+  expect(error.message).toContain("┌")
+  expect(error.message).toContain("▼")
+  expect(error.message).toContain("│ scope")
+  expect(error.message).not.toContain("定调研框架") // no summaries in the question copy
+  expect(error.message).toContain("copied verbatim")
+  expect(error.message).toContain("never vzenith/vzenith/deepseek-flash")
 })
 
 test("planning posts the diagram and returns a token before anything runs", async () => {
@@ -91,12 +121,65 @@ test("the run tool needs the user's confirmation and a known token", async () =>
   )
 })
 
-test("a plan that uses an undefined role is rejected", async () => {
+test("concurrency is capped to the 1-16 the schema and the prompt promise", async () => {
   const { ctx, tools } = fakeCtx()
+  await register(ctx)
+  const plan = tool(tools, "workflow_plan")
+  const high = await plan.execute({ plan: [{ id: "a" }], ask: false, concurrency: 100 }, context)
+  const fractional = await plan.execute({ plan: [{ id: "a" }], ask: false, concurrency: 2.5 }, context)
+  expect(high.content).toContain("concurrency 16")
+  expect(fractional.content).toContain("concurrency 2")
+})
+
+test("live run snapshots keep only the most recent sessions", async () => {
+  const { ctx, tools, rpc } = fakeCtx()
+  await register(ctx)
+  const plan = tool(tools, "workflow_plan")
+  for (let i = 0; i < 55; i += 1) {
+    await plan.execute({ plan: [{ id: "a" }], ask: false, name: `w${i}` }, { sessionID: `ses_${i}` })
+  }
+  const state = rpc[0].state
+  expect((await state({ sessionID: "ses_0" })).run).toBe("")
+  expect(JSON.parse((await state({ sessionID: "ses_54" })).run).name).toBe("w54")
+})
+
+test("a declared role is dropped when the user gave no per-role models", async () => {
+  const { ctx, tools } = fakeCtx()
+  await register(ctx)
+  const planned = await tool(tools, "workflow_plan").execute(
+    { plan: [{ id: "a", role: "scope", summary: "定框架" }], ask: false },
+    context,
+  )
+  expect(planned.content).toContain("a — 定框架")
+  expect(planned.content).not.toContain("scope")
+})
+
+test("a role named after an Object method is not treated as configured", async () => {
+  const { ctx, tools } = fakeCtx()
+  await register(ctx)
+  const planned = await tool(tools, "workflow_plan").execute(
+    { plan: [{ id: "a", role: "toString" }], ask: false },
+    context,
+  )
+  expect(planned.content).not.toContain("toString")
+})
+
+test("an undefined role is rejected once the user configured roles", async () => {
+  const { ctx, tools } = fakeCtx({ roles: { review: "p/r" } })
   await register(ctx)
   await expect(
     tool(tools, "workflow_plan").execute({ plan: [{ id: "a", role: "typo" }], ask: false }, context),
-  ).rejects.toThrow('uses role "typo"')
+  ).rejects.toThrow("is not one of: review")
+})
+
+test("a provider repeated in the model id is collapsed to one slash", async () => {
+  const { ctx, tools } = fakeCtx()
+  await register(ctx)
+  const planned = await tool(tools, "workflow_plan").execute(
+    { plan: [{ id: "a" }], ask: false, model: "vzenith/vzenith/deepseek-flash" },
+    context,
+  )
+  expect(planned.content).toContain("model vzenith/deepseek-flash ·")
 })
 
 test("a confirmed plan runs end to end with ask:false and cannot run twice", async () => {

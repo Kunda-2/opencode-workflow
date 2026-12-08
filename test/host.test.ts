@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 import { createHost } from "../src/host"
 
 function makeCtx(messages?: Array<Record<string, unknown>>) {
@@ -26,6 +26,7 @@ function makeCtx(messages?: Array<Record<string, unknown>>) {
       remove: async ({ sessionID }: { sessionID: string }) => {
         removed.push(sessionID)
       },
+      interrupt: async () => {},
     },
   }
   return { ctx: ctx as any, created, removed, checks }
@@ -67,13 +68,92 @@ test("an unknown role is an error before a session is created", async () => {
   expect(created).toHaveLength(0)
 })
 
+test("onSession reports the created session with its stage id", async () => {
+  const { ctx } = makeCtx()
+  const seen: string[] = []
+  const host = createHost(ctx, {
+    ...config,
+    onSession: (sessionID, stageID) => seen.push(`${stageID}:${sessionID}`),
+  })
+
+  await host.agent("x", { stageID: "analyze:1" })
+
+  expect(seen).toEqual(["analyze:1:ses_1"])
+})
+
 test("a session that never completes is an error and is kept", async () => {
   const { ctx, removed } = makeCtx([{ type: "user", text: "go" }])
-  const host = createHost(ctx, config)
+  ctx.session.wait = () => new Promise<void>(() => {})
+  const host = createHost(ctx, { ...config, agentTimeoutMs: 50 })
   const error = await host.agent("x").catch((failure: Error) => failure)
-  expect(String(error)).toContain("no completed reply")
+  expect(String(error)).toContain("agent timed out after 0s")
   expect(String(error)).toContain("session ses_1")
   expect(removed).toEqual([])
+})
+
+test("polling stops once the agent timed out", async () => {
+  let polls = 0
+  const { ctx } = makeCtx()
+  // Every wait returns at once with an incomplete message: without the live
+  // flag this loop would keep polling after the deadline.
+  ctx.session.context = async () => {
+    polls += 1
+    return []
+  }
+  const host = createHost(ctx, { ...config, agentTimeoutMs: 30 })
+  await host.agent("x").catch(() => {})
+  const after = polls
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  expect(polls).toBe(after)
+})
+
+test("an agent still times out when the runtime has no interrupt", async () => {
+  const { ctx } = makeCtx()
+  ctx.session.wait = () => new Promise<void>(() => {})
+  delete (ctx.session as any).interrupt
+  const host = createHost(ctx, { ...config, agentTimeoutMs: 30 })
+  const error = await host.agent("x").catch((failure: Error) => failure)
+  expect(String(error)).toContain("agent timed out")
+})
+
+test("a role named after an Object method is not a configured role", async () => {
+  const { ctx, created } = makeCtx()
+  const host = createHost(ctx, config)
+  await expect(host.agent("x", { role: "toString" })).rejects.toThrow("unknown role")
+  expect(created).toHaveLength(0)
+})
+
+test("a queued prompt that completes on a later wait is still returned", async () => {
+  let waits = 0
+  const { ctx } = makeCtx()
+  ctx.session.wait = async () => {
+    waits += 1
+  }
+  ctx.session.context = async () =>
+    waits < 3
+      ? [{ type: "assistant", content: [] }]
+      : [{ type: "assistant", content: [{ type: "text", text: "done" }], time: { completed: 1 } }]
+  const host = createHost(ctx, config)
+  expect((await host.agent("x")).text).toBe("done")
+})
+
+test("a slow-starting subagent is not cut off before agentTimeoutMs", async () => {
+  let polls = 0
+  const { ctx } = makeCtx()
+  ctx.session.context = async () =>
+    ++polls < 2
+      ? [{ type: "assistant", content: [] }]
+      : [{ type: "assistant", content: [{ type: "text", text: "done" }], time: { completed: 1 } }]
+  // Each poll jumps well past the retired 3s inner deadline; the agent itself
+  // is healthy, so only agentTimeoutMs may end the wait.
+  const base = Date.now()
+  const clock = spyOn(Date, "now").mockImplementation(() => base + polls * 4_000)
+  try {
+    const host = createHost(ctx, { ...config, agentTimeoutMs: 60_000 })
+    expect((await host.agent("x")).text).toBe("done")
+  } finally {
+    clock.mockRestore()
+  }
 })
 
 test("a failed agent keeps its session and reports the provider error", async () => {
@@ -150,4 +230,32 @@ test("an agent that never finishes is interrupted at its own deadline", async ()
   // the timeout) decides here, so keep the timeout large and assert the guard.
   const host = createHost(ctx, { ...config, agentTimeoutMs: 100 })
   await expect(host.agent("x")).rejects.toThrow("agent timed out after 0s")
+})
+
+test("aborting interrupts the running subagent instead of leaving it alive", async () => {
+  const controller = new AbortController()
+  let interrupted = 0
+  const ctx = {
+    location: { directory: "/tmp" },
+    permission: { assert: async () => {} },
+    session: {
+      create: async () => ({ id: "ses_abort" }),
+      prompt: async () => {},
+      wait: () => new Promise<void>(() => {}),
+      context: async () => [],
+      remove: async () => {},
+      interrupt: async () => {
+        interrupted += 1
+      },
+    },
+  } as any
+  const host = createHost(ctx, { ...config, signal: controller.signal, agentTimeoutMs: 10_000 })
+  const running = host.agent("x").catch((failure: Error) => failure)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  controller.abort()
+
+  const error = await running
+  expect(interrupted).toBe(1)
+  expect(String(error)).toContain("workflow aborted")
+  expect(String(error)).toContain("session ses_abort")
 })

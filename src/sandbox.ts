@@ -7,6 +7,9 @@ export interface AgentOptions {
   role?: string
   title?: string
   keep?: boolean
+  /** Internal: stage id, so the host can attribute the created session. It must
+   * stay a plain string: options cross a structured-clone boundary. */
+  stageID?: string
 }
 
 export interface AgentResult {

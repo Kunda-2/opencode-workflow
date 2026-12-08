@@ -1,5 +1,7 @@
 export interface StageSpec {
   id: string
+  /** One line in the user's language: what this stage does. */
+  summary?: string
   agent?: string
   role?: string
   model?: string
@@ -55,7 +57,8 @@ function assertAcyclic(specs: StageSpec[]) {
 export function label(stage: StageSpec | StageState): string {
   const detail = stage.role ?? stage.model
   const who = [stage.agent, detail].filter(Boolean).join(" · ")
-  return who ? `${stage.id} (${who})` : stage.id
+  const head = who ? `${stage.id} (${who})` : stage.id
+  return stage.summary ? `${head} — ${stage.summary}` : head
 }
 
 /** Indented flow: each stage sits under its first dependency, extra deps noted. */
@@ -84,6 +87,158 @@ export function renderFlow(stages: StageState[]): string {
   const rootsLast = roots.length - 1
   roots.forEach((root, index) => walk(root, "", roots.length > 1 ? (index === rootsLast ? "└─ " : "├─ ") : "", index === rootsLast))
   return lines.join("\n")
+}
+
+/** Display columns, so a box built with CJK text keeps its borders aligned. */
+export function textWidth(text: string): number {
+  let width = 0
+  for (const char of text) width += WIDE.test(char) ? 2 : 1
+  return width
+}
+
+const WIDE =
+  /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6\u{1F300}-\u{1FAFF}]/u
+
+function clip(text: string, max: number): string {
+  if (textWidth(text) <= max) return text
+  let out = ""
+  let width = 0
+  for (const char of text) {
+    const next = textWidth(char)
+    if (width + next > max - 1) break
+    out += char
+    width += next
+  }
+  return `${out}…`
+}
+
+const UP = 1
+const DOWN = 2
+const LEFT = 4
+const RIGHT = 8
+const TILE: Record<number, string> = {
+  [UP]: "│",
+  [DOWN]: "│",
+  [LEFT]: "─",
+  [RIGHT]: "─",
+  [UP | DOWN]: "│",
+  [LEFT | RIGHT]: "─",
+  [DOWN | RIGHT]: "┌",
+  [DOWN | LEFT]: "┐",
+  [UP | RIGHT]: "└",
+  [UP | LEFT]: "┘",
+  [UP | DOWN | RIGHT]: "├",
+  [UP | DOWN | LEFT]: "┤",
+  [DOWN | LEFT | RIGHT]: "┬",
+  [UP | LEFT | RIGHT]: "┴",
+  [UP | DOWN | LEFT | RIGHT]: "┼",
+}
+
+/** Box-and-arrow chart for the plan the user is asked to approve: one row of
+ * boxes per dependency level, stages of the same level side by side. `summaryMax`
+ * clips the line under the id; 0 draws bare ids, for a narrow terminal or question. */
+export function renderChart(stages: StageSpec[], summaryMax = 24): string {
+  if (stages.length === 0) return ""
+  const byID = new Map(stages.map((stage) => [stage.id, stage]))
+  const level = new Map<string, number>()
+  const depth = (id: string): number => {
+    const known = level.get(id)
+    if (known !== undefined) return known
+    level.set(id, 0) // a declared plan is acyclic; this also stops a cycle recursing
+    const deps = (byID.get(id)?.deps ?? []).filter((dep) => byID.has(dep))
+    const value = deps.length > 0 ? Math.max(...deps.map(depth)) + 1 : 0
+    level.set(id, value)
+    return value
+  }
+  const levels: StageSpec[][] = []
+  for (const stage of stages) (levels[depth(stage.id)] ??= []).push(stage)
+
+  const GAP = 4
+  const boxes = levels.map((row) =>
+    row.map((stage) => {
+      const lines = [stage.id, ...(summaryMax > 0 && stage.summary ? [clip(stage.summary, summaryMax)] : [])]
+      return { stage, lines, w: Math.max(...lines.map(textWidth)) + 4, x: 0, cx: 0 }
+    }),
+  )
+  const widths = boxes.map((row) => row.reduce((sum, box) => sum + box.w, 0) + GAP * (row.length - 1))
+  const width = Math.max(...widths)
+  boxes.forEach((row, index) => {
+    let x = Math.floor((width - widths[index]) / 2)
+    for (const box of row) {
+      box.x = x
+      box.cx = x + Math.floor(box.w / 2)
+      x += box.w + GAP
+    }
+  })
+  // A single stage under a single parent sits exactly on its centre column, so a
+  // straight chain stays a straight line instead of jogging one cell.
+  boxes.forEach((row, index) => {
+    if (index === 0 || row.length !== 1) return
+    const child = row[0]
+    const parents = boxes[index - 1].filter((parent) => (child.stage.deps ?? []).includes(parent.stage.id))
+    if (parents.length !== 1) return
+    const x = Math.max(0, Math.min(width - child.w, parents[0].cx - Math.floor(child.w / 2)))
+    child.x = x
+    child.cx = x + Math.floor(child.w / 2)
+  })
+
+  const out: string[] = []
+  boxes.forEach((row, index) => {
+    const height = Math.max(...row.map((box) => box.lines.length)) + 2
+    for (let line = 0; line < height; line++) {
+      let text = ""
+      let cursor = 0
+      for (const box of row) {
+        const inner = box.w - 2
+        const content = line > 0 && line < height - 1 ? (box.lines[line - 1] ?? "") : ""
+        const body =
+          line === 0
+            ? `┌${"─".repeat(inner)}┐`
+            : line === height - 1
+              ? `└${"─".repeat(inner)}┘`
+              : `│ ${content}${" ".repeat(inner - 2 - textWidth(content))} │`
+        text += `${" ".repeat(box.x - cursor)}${body}`
+        cursor = box.x + box.w
+      }
+      out.push(text.trimEnd())
+    }
+
+    const children = boxes[index + 1] ?? []
+    const linked = children.filter((child) =>
+      (child.stage.deps ?? []).some((dep) => row.some((parent) => parent.stage.id === dep)),
+    )
+    if (linked.length === 0) return
+    const feeding = row.filter((parent) =>
+      linked.some((child) => (child.stage.deps ?? []).includes(parent.stage.id)),
+    )
+
+    const stem = new Map<number, number>()
+    for (const parent of feeding) stem.set(parent.cx, UP | DOWN)
+    out.push(tiles(stem, width))
+
+    // One bus per level: separate chains on the same level would be joined by
+    // a horizontal line, which a linear workflow never shows.
+    const bus = new Map<number, number>()
+    const columns = [...feeding.map((parent) => parent.cx), ...linked.map((child) => child.cx)]
+    const left = Math.min(...columns)
+    const right = Math.max(...columns)
+    for (let x = left; x <= right; x++) bus.set(x, (x > left ? LEFT : 0) | (x < right ? RIGHT : 0))
+    for (const parent of feeding) bus.set(parent.cx, (bus.get(parent.cx) ?? 0) | UP)
+    for (const child of linked) bus.set(child.cx, (bus.get(child.cx) ?? 0) | DOWN)
+    // A straight chain needs no bus row; it would only stretch the gap.
+    if ([...bus.values()].some((mask) => (mask & (LEFT | RIGHT)) !== 0)) out.push(tiles(bus, width))
+
+    const arrow = new Map<number, number>()
+    for (const child of linked) arrow.set(child.cx, -1)
+    out.push(tiles(arrow, width))
+  })
+  return out.join("\n")
+}
+
+function tiles(cells: Map<number, number>, width: number): string {
+  let text = ""
+  for (let x = 0; x < width; x++) text += (cells.get(x) ?? 0) === -1 ? "▼" : (TILE[cells.get(x) ?? 0] ?? " ")
+  return text.trimEnd()
 }
 
 export function renderMermaid(stages: StageState[]): string {
