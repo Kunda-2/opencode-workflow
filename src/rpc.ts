@@ -19,6 +19,20 @@ export const WorkflowRpc = Rpc.define({
         additionalProperties: false,
       },
     },
+    stop: {
+      input: {
+        type: "object",
+        properties: { sessionID: { type: "string" } },
+        required: ["sessionID"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { stopped: { type: "boolean" } },
+        required: ["stopped"],
+        additionalProperties: false,
+      },
+    },
   },
   events: {
     progress: {
@@ -35,7 +49,7 @@ export const WorkflowRpc = Rpc.define({
 export interface RunSnapshot {
   sessionID: string
   name: string
-  status: "planned" | "running" | "done" | "failed"
+  status: "planned" | "running" | "done" | "failed" | "stopped"
   model?: string
   concurrency: number
   startedAt: number

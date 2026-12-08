@@ -39,6 +39,11 @@ export function runWorkflow(options: RunnerOptions): Promise<ScriptResult> {
       options.timeoutMs,
     )
     options.signal?.addEventListener("abort", onAbort, { once: true })
+    // A signal that was already aborted before the worker started must not run it.
+    if (options.signal?.aborted) {
+      onAbort()
+      return
+    }
 
     const reply = (id: number, ok: boolean, value?: unknown, error?: string) =>
       worker.postMessage({ type: "reply", id, ok, value, error })

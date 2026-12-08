@@ -10,22 +10,29 @@ import { runWorkflow } from "./runner"
 
 const PLAN_TTL_MS = 30 * 60_000
 
+type RunningRun = { controller: AbortController; name: string }
+// A plugin hot-reload re-evaluates this module; keeping the map on globalThis
+// lets the new instance still stop a run started by the old one.
+const RUNNING_KEY = Symbol.for("opencode-workflow.running")
+const runningRuns: Map<string, RunningRun> =
+  ((globalThis as any)[RUNNING_KEY] as Map<string, RunningRun> | undefined) ??
+  new Map<string, RunningRun>()
+;(globalThis as any)[RUNNING_KEY] = runningRuns
+
 const PLAN_DESCRIPTION = `Create a workflow and show it to the user before anything runs.
 
-Call it before you ask anything: it validates the plan, opens the workflow panel, and returns the
-box-and-arrow chart plus a Mermaid flowchart. Without the user's model and concurrency it fails
-with a message that carries a compact chart — that failure is the question to ask next, not an error
-to repair.
+Call it before you ask anything: it validates the plan and, without the user's model and concurrency,
+returns the plan overview (a box-and-arrow chart plus one line per stage). Show that overview to the
+user in a normal message — it scrolls — and keep it out of the question dialog.
 
 Pass the whole plan up front: plan is an array of { id, summary?, agent?, role?, model?, deps? }
 (deps list the stage ids a stage waits for). summary is one line in the user's language saying what
-that stage does and produces: the panel and the chart labels show it, so write it for every stage.
+that stage does and produces: the panel and the overview show it, so write it for every stage.
 
-Then ask exactly once with the question tool, in the user's language: begin the question text with
-that chart copied verbatim (same lines and characters), then the goal, one line per stage saying what
-it produces, which stages run in parallel and the final deliverable; the fields are the default subagent model, the max
-concurrency 1-16, optional "role=provider/model" pairs, and start / adjust / cancel. Never ask for a
-model without showing the shape of the run.
+Then ask exactly once with the question tool, in the user's language, a SHORT question that only asks
+for: (1) the default subagent model, (2) the max concurrency 1-16, (3) optional "role=provider/model"
+pairs; options: start / adjust / cancel. Keep the chart, the stage list and the plan out of the
+question — the overview is separate so the dialog fits one screen.
 
 Model IDs are exactly provider/model with one slash, copied from the enabled models list
 (vzenith/deepseek-flash); never add the provider twice (vzenith/vzenith/deepseek-flash).
@@ -88,6 +95,15 @@ export async function register(ctx: any) {
   const maxCommands = numberOption(options.maxCommands, 200)
   const configuredRoles = isRoles(options.roles) ? options.roles : {}
   const pendingPlans = new Map<string, PendingPlan>()
+  // One cancellable run per session. The AbortSignal reaches the runner (worker
+  // terminated) and the host (in-flight subagent sessions interrupted, shells killed).
+  const running = runningRuns
+  const stopRun = (sessionID: string): boolean => {
+    const entry = running.get(sessionID)
+    if (!entry) return false
+    entry.controller.abort()
+    return true
+  }
 
   // Live run snapshots for the TUI panel. Guarded: an older server without
   // plugin RPC must not fail the whole plugin.
@@ -100,6 +116,7 @@ export async function register(ctx: any) {
       state: async (input: { sessionID: string }) => ({
         run: snapshots.get(input.sessionID) ? JSON.stringify(snapshots.get(input.sessionID)) : "",
       }),
+      stop: async (input: { sessionID: string }) => ({ stopped: stopRun(input.sessionID) }),
     })
     emitProgress = (snapshot: RunSnapshot) => {
       // Re-insert so an active session's snapshot is the newest, then drop the
@@ -177,6 +194,20 @@ export async function register(ctx: any) {
       "```",
     ].join("\n")
 
+  /** The plan the user reads before approving: chart plus one line per stage. It is
+   * intentionally separate from the question dialog, which stays one screen tall. */
+  const overview = (name: string, stages: StageState[]) =>
+    [
+      `workflow ${name}`,
+      "",
+      renderChart(stages),
+      "",
+      ...stages.map((stage) => {
+        const after = stage.deps?.length ? ` (after ${stage.deps.join(", ")})` : ""
+        return `- ${stage.id}${stage.summary ? ` — ${stage.summary}` : ""}${after}`
+      }),
+    ].join("\n")
+
   await ctx.tool.transform((editor) => {
     editor.add({
       name: "workflow_plan",
@@ -237,15 +268,15 @@ export async function register(ctx: any) {
         const stages: StageState[] = specs.map((spec) => ({ ...spec, status: "pending" }))
 
         if (input.ask !== false && ask && (!input.model || !input.concurrency)) {
-          // The plan is spelled out in the error so the model can show it to the
-          // user in the same question that asks for the model and concurrency.
-          // The chart is drawn without summaries: the wide chart wraps inside a question.
+          // The overview stays in the tool result (shown as a normal message, which
+          // scrolls); the question only asks for the settings so it fits one screen.
           throw new Error(
-            `workflow "${name}" needs the user's choice first. Ask with the question tool, in the ` +
-              "user's language, and begin the question text with this chart copied verbatim:\n\n" +
-              `${renderChart(stages, 0)}\n\n` +
-              "then the goal, what each stage produces, which stages run in parallel and the final " +
-              "deliverable. Fields: (1) the default model for subagents, (2) max concurrent subagents " +
+            `workflow "${name}" needs the user's choice first.\n\n` +
+              "Overview — show this to the user in a normal assistant message, then keep it OUT of " +
+              "the question dialog:\n\n" +
+              `${overview(name, stages)}\n\n` +
+              "Then ask ONCE with the question tool, in the user's language, a SHORT question that " +
+              "only asks for: (1) the default model for subagents, (2) max concurrent subagents " +
               '1-16, (3) optional per-role models as "role=provider/model" pairs; options: start / ' +
               "adjust / cancel. Model IDs are exactly provider/model with one slash, copied from the " +
               "enabled models list (vzenith/deepseek-flash, never vzenith/vzenith/deepseek-flash). " +
@@ -289,11 +320,10 @@ export async function register(ctx: any) {
           content:
             diagram(name, stages, settings, "created") +
             `\n\ntoken: ${token}` +
-            "\n\nNext: ask the user once with the question tool in their language. Begin the question " +
-            "text with the chart above, copied verbatim; then the goal, one line per stage saying what " +
-            "it produces, what runs in parallel and the final deliverable; then the model, the " +
-            'concurrency and whether to start. If they already approved this exact plan, run it with ' +
-            "workflow({ token, script, confirmed: true }).",
+            "\n\nThe overview above is separate from the question. If the user still needs to choose, " +
+            "ask once with the question tool a SHORT question for the model, concurrency and whether " +
+            "to start; keep the chart and stage list out of it. If they already approved this exact " +
+            "plan, run it with workflow({ token, script, confirmed: true }).",
         }
       },
     })
@@ -323,134 +353,156 @@ export async function register(ctx: any) {
         }
         if (input.confirmed !== true && ask) {
           throw new Error(
-            "the user has not confirmed this plan. Show them the flow from workflow_plan in their " +
-              "language (goal, what each stage produces, what runs in parallel, the deliverable), " +
-              "ask whether to start or change it (question tool), then call workflow with confirmed: true.",
+            "the user has not confirmed this plan. Show the overview from workflow_plan in their " +
+              "language in a normal message (goal, what each stage produces, what runs in parallel, " +
+              "the deliverable), then ask a SHORT question (question tool) with only start / adjust / " +
+              "cancel; keep the overview out of the question. Then call workflow with confirmed: true.",
           )
+        }
+        if (running.has(context.sessionID)) {
+          throw new Error("a workflow is already running in this session; stop it first")
         }
         pendingPlans.delete(input.token)
 
         const { name, settings } = plan
-        const runKey = journalKey({
-          name,
-          plan: plan.stages,
-          script: input.script,
-          model: settings.model,
-          concurrency: settings.concurrency,
-          roles: settings.roles,
-        })
-        const entry = input.resume === false ? undefined : await loadJournal(ctx.storage, runKey)
-        const results: Record<string, unknown> = { ...(entry?.results ?? {}) }
-        const resumed = Object.keys(results).length
-        // Writes are serialized so a late stage save cannot resurrect an entry
-        // after the final clear.
-        let writes: Promise<unknown> = Promise.resolve()
-        const persist = (status: "running" | "done" | "failed") => {
-          writes = writes.then(() =>
-            saveJournal(ctx.storage, {
-              key: runKey,
-              created: entry?.created ?? Date.now(),
-              name,
-              script: input.script,
-              status,
-              results: results as any,
-            }),
-          )
-          return writes
-        }
-
-        // Session ids live in the main thread (the worker only sends plain
-        // stage state), so the snapshot overlays them by stage id.
-        const sessionByStage = new Map<string, string>()
-        let reemit: (() => void) | undefined
-        const host = createHost(ctx as any, {
-          sessionID: context.sessionID,
-          defaultAgent,
-          defaultModel: settings.model,
-          roles: settings.roles,
-          keepSessions,
-          shellTimeoutMs,
-          maxAgents,
-          maxCommands,
-          agentTimeoutMs,
-          onSession: (sessionID, stageID) => {
-            if (stageID) sessionByStage.set(stageID, sessionID)
-            void recordSession(ctx.storage, { sessionID, runAt: Date.now(), runKey })
-            reemit?.()
-          },
-          signal: context.signal,
-        })
-
-        let stages: StageState[] = plan.stages.map((spec) => ({ ...spec, status: "pending" as const }))
-        const startedAt = Date.now()
-        const snapshot = (status: RunSnapshot["status"]) =>
-          toSnapshot(
-            { name, settings },
-            context.sessionID,
-            status,
-            stages.map((stage) => ({ ...stage, sessionID: stage.sessionID ?? sessionByStage.get(stage.id) })),
-            startedAt,
-            host.stats.agents,
-          )
-        reemit = () => emitProgress?.(snapshot("running"))
-        const describe = () => {
-          const done = stages.filter((stage) => stage.status === "done").length
-          return `workflow ${name}: ${done}/${stages.length} stages done, ${host.stats.agents} agent(s)`
-        }
-
-        emitProgress?.(snapshot("running"))
-        let result
+        // The tool call's own abort (Esc / Ctrl+C) and /workflow-stop both land here.
+        const controller = new AbortController()
+        const forwardAbort = () => controller.abort()
+        if (context.signal?.aborted) controller.abort()
+        else context.signal?.addEventListener("abort", forwardAbort, { once: true })
+        // Claim the session before the first await: two concurrent calls would
+        // otherwise both pass the guard, and the second set/delete would leave
+        // the first run unstoppable.
+        running.set(context.sessionID, { controller, name })
         try {
-          result = await runWorkflow({
-            script: input.script,
-            filename: `${name}.workflow.js`,
-            concurrency: settings.concurrency,
-            roles: Object.keys(settings.roles),
-            plan: plan.stages,
-            cached: results as any,
-            onStageResult: (id, stageResult) => {
-              results[id] = stageResult
-              void persist("running")
-            },
-            timeoutMs: runTimeoutMs,
-            signal: context.signal,
-            host,
-            onLog: (line) => void context.progress?.({ status: line.slice(0, 200) }),
-            onEvent: (_type, next) => {
-              stages = next
-              emitProgress?.(snapshot("running"))
-              if (progressMode === "all") post(context.sessionID, renderStatus(stages))
-              void context.progress?.({ status: describe() })
-            },
-          })
-        } catch (error) {
-          emitProgress?.(snapshot("failed"))
-          await persist("failed")
-          const message = error instanceof Error ? error.message : String(error)
-          throw new Error(
-            `${name} failed after ${host.stats.agents} agent(s), ${host.stats.commands} command(s): ${message}`,
-          )
-        }
-
-        emitProgress?.(snapshot("done"))
-        // A finished run must not be resumed later with stale stage results.
-        await writes
-        await clearJournal(ctx.storage, runKey)
-        post(context.sessionID, renderStatus(stages))
-
-        return {
-          content: formatRun({
+          const runKey = journalKey({
             name,
-            durationMs: result.durationMs,
+            plan: plan.stages,
+            script: input.script,
             model: settings.model,
             concurrency: settings.concurrency,
-            agents: host.stats.agents,
-            commands: host.stats.commands,
-            stages,
-            logs: result.logs,
-            report: result.report,
-            resumed,
-          }),
+            roles: settings.roles,
+          })
+          const entry = input.resume === false ? undefined : await loadJournal(ctx.storage, runKey)
+          const results: Record<string, unknown> = { ...(entry?.results ?? {}) }
+          const resumed = Object.keys(results).length
+          // Writes are serialized so a late stage save cannot resurrect an entry
+          // after the final clear.
+          let writes: Promise<unknown> = Promise.resolve()
+          const persist = (status: "running" | "done" | "failed") => {
+            writes = writes.then(() =>
+              saveJournal(ctx.storage, {
+                key: runKey,
+                created: entry?.created ?? Date.now(),
+                name,
+                script: input.script,
+                status,
+                results: results as any,
+              }),
+            )
+            return writes
+          }
+
+          // Session ids live in the main thread (the worker only sends plain
+          // stage state), so the snapshot overlays them by stage id.
+          const sessionByStage = new Map<string, string>()
+          let reemit: (() => void) | undefined
+          const host = createHost(ctx as any, {
+            sessionID: context.sessionID,
+            defaultAgent,
+            defaultModel: settings.model,
+            roles: settings.roles,
+            keepSessions,
+            shellTimeoutMs,
+            maxAgents,
+            maxCommands,
+            agentTimeoutMs,
+            onSession: (sessionID, stageID) => {
+              if (stageID) sessionByStage.set(stageID, sessionID)
+              void recordSession(ctx.storage, { sessionID, runAt: Date.now(), runKey })
+              reemit?.()
+            },
+            signal: controller.signal,
+          })
+
+          let stages: StageState[] = plan.stages.map((spec) => ({ ...spec, status: "pending" as const }))
+          const startedAt = Date.now()
+          const snapshot = (status: RunSnapshot["status"]) =>
+            toSnapshot(
+              { name, settings },
+              context.sessionID,
+              status,
+              stages.map((stage) => ({ ...stage, sessionID: stage.sessionID ?? sessionByStage.get(stage.id) })),
+              startedAt,
+              host.stats.agents,
+            )
+          reemit = () => emitProgress?.(snapshot("running"))
+          const describe = () => {
+            const done = stages.filter((stage) => stage.status === "done").length
+            return `workflow ${name}: ${done}/${stages.length} stages done, ${host.stats.agents} agent(s)`
+          }
+
+          emitProgress?.(snapshot("running"))
+          let result
+          try {
+            result = await runWorkflow({
+              script: input.script,
+              filename: `${name}.workflow.js`,
+              concurrency: settings.concurrency,
+              roles: Object.keys(settings.roles),
+              plan: plan.stages,
+              cached: results as any,
+              onStageResult: (id, stageResult) => {
+                results[id] = stageResult
+                void persist("running")
+              },
+              timeoutMs: runTimeoutMs,
+              signal: controller.signal,
+              host,
+              onLog: (line) => void context.progress?.({ status: line.slice(0, 200) }),
+              onEvent: (_type, next) => {
+                stages = next
+                emitProgress?.(snapshot("running"))
+                if (progressMode === "all") post(context.sessionID, renderStatus(stages))
+                void context.progress?.({ status: describe() })
+              },
+            })
+          } catch (error) {
+            const stopped = controller.signal.aborted
+            emitProgress?.(snapshot(stopped ? "stopped" : "failed"))
+            await persist("failed")
+            if (stopped) {
+              throw new Error(`${name} stopped by the user. Do not restart unless the user asks.`)
+            }
+            const message = error instanceof Error ? error.message : String(error)
+            throw new Error(
+              `${name} failed after ${host.stats.agents} agent(s), ${host.stats.commands} command(s): ${message}`,
+            )
+          }
+
+          emitProgress?.(snapshot("done"))
+          // A finished run must not be resumed later with stale stage results.
+          await writes
+          await clearJournal(ctx.storage, runKey)
+          post(context.sessionID, renderStatus(stages))
+
+          return {
+            content: formatRun({
+              name,
+              durationMs: result.durationMs,
+              model: settings.model,
+              concurrency: settings.concurrency,
+              agents: host.stats.agents,
+              commands: host.stats.commands,
+              stages,
+              logs: result.logs,
+              report: result.report,
+              resumed,
+            }),
+          }
+        } finally {
+          running.delete(context.sessionID)
+          context.signal?.removeEventListener("abort", forwardAbort)
         }
       },
     })
@@ -468,13 +520,13 @@ export async function register(ctx: any) {
           text: [
             "Handle this request as a workflow, in the user's language throughout:",
             "1. Call workflow_plan with the full plan (name, every stage with its summary and deps) and",
-            "no model or concurrency yet. It fails on purpose with a flow chart and the question to",
-            "ask: treat that as your next message, not as an error to retry.",
-            "2. Ask exactly once with the question tool: begin the question text with that chart copied",
-            "verbatim, then the goal, what each stage produces, what runs in parallel and the final",
-            "deliverable; fields: the default subagent model (provider/model, one slash, from the",
-            "enabled models list), the max concurrency (1-16), optional role=provider/model pairs;",
-            "options: start / adjust / cancel.",
+            "no model or concurrency yet. It fails on purpose with the plan overview (flow chart + one",
+            "line per stage): show that overview to the user in a normal message, then treat the",
+            "failure as your next message, not as an error to retry.",
+            "2. Ask exactly once with the question tool a SHORT question that only asks for: the default",
+            "subagent model (provider/model, one slash, from the enabled models list), the max",
+            "concurrency (1-16), optional role=provider/model pairs; options: start / adjust / cancel.",
+            "Keep the chart and stage list OUT of the question so the dialog fits one screen.",
             "3. Call workflow_plan again with model, concurrency and roles, then workflow with the token",
             "and confirmed: true once the user said start. The script runs the declared stages with",
             "stage(), parallel(), pipeline() and run(), and reports what was verified and what was not.",
@@ -484,6 +536,15 @@ export async function register(ctx: any) {
             prompt.text,
           ].join("\n"),
         })
+      },
+    })
+
+    editor.add({
+      name: "workflow-stop",
+      description: "Stop the workflow running in this session",
+      execute: async ({ sessionID }) => {
+        if (!stopRun(sessionID)) throw new Error("没有运行中的工作流")
+        post(sessionID, "已停止运行中的工作流")
       },
     })
   })

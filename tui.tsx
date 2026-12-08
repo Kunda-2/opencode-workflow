@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { For, Show, createSignal } from "solid-js"
-import { label, renderFlow } from "./src/diagram"
+import { label, levelsOf } from "./src/diagram"
 import { WorkflowRpc, type RunSnapshot } from "./src/rpc"
 
 const PANEL = "workflow.run"
@@ -9,7 +9,7 @@ const [now, setNow] = createSignal(Date.now())
 const [selected, setSelected] = createSignal(0)
 
 const MARK: Record<string, string> = { pending: "○", running: "◐", done: "●", failed: "✗" }
-const HEAD: Record<string, string> = { planned: "待确认", running: "运行中", done: "已完成", failed: "失败" }
+const HEAD: Record<string, string> = { planned: "待确认", running: "运行中", done: "已完成", failed: "失败", stopped: "已停止" }
 
 function dots(done: number, total: number): string {
   if (!total) return ""
@@ -22,25 +22,22 @@ function secs(ms: number | undefined): string {
   return ms === undefined || ms === null ? "" : `${(ms / 1000).toFixed(1)}s`
 }
 
-/** renderFlow puts nothing or `  [joins ...]` after the label, so an id that
- * prefixes another id (`a` / `a2`) must not claim the longer line. */
-function isStageLine(rest: string, stage: RunSnapshot["stages"][number]): boolean {
-  const text = label(stage as any)
-  return rest === text || rest.startsWith(`${text}  [joins`)
-}
-
-/** The dependency tree with a status mark in front of every stage. */
+/** Dependency levels with a status mark per stage: stages on the same level run
+ * in parallel, and `← 前置` lists what must finish first. */
 export function tree(stages: RunSnapshot["stages"], picked: number): string[] {
-  const states = stages.map((stage) => ({ ...stage, status: stage.status }))
-  return renderFlow(states as any).split("\n").map((line) => {
-    const prefix = /^([│├└─ ]*)/.exec(line)?.[0] ?? ""
-    const rest = line.slice(prefix.length)
-    const index = stages.findIndex((stage) => isStageLine(rest, stage))
-    const stage = stages[index]
-    const mark = stage ? (stage.cached ? "↺" : (MARK[stage.status] ?? "○")) : " "
-    const cursor = index === picked ? "▸" : " "
-    return `${prefix}${cursor} ${mark} ${rest}`
+  const out: string[] = []
+  levelsOf(stages as any).forEach((row, level) => {
+    if (!row?.length) return
+    out.push(`第 ${level + 1} 层${row.length > 1 ? ` · 并行 ${row.length}` : ""}`)
+    for (const stage of row) {
+      const index = stages.indexOf(stage as RunSnapshot["stages"][number])
+      const mark = stage.cached ? "↺" : (MARK[(stage as any).status] ?? "○")
+      const cursor = index === picked ? "▸" : " "
+      const deps = stage.deps?.length ? `  ← 前置 ${stage.deps.join(", ")}` : ""
+      out.push(`  ${cursor} ${mark} ${label(stage as any)}${deps}`)
+    }
   })
+  return out
 }
 
 export default Plugin.define({
@@ -100,7 +97,10 @@ export default Plugin.define({
         out.push("（没有阶段）")
       }
       out.push("")
-      out.push("点击上方状态条或 /workflow-panel 打开 · 聚焦后 ↑↓ 选择 · Enter 查看子会话 · Esc 关闭")
+      out.push(
+        "点击上方状态条或 /workflow-panel 打开 · 聚焦后 ↑↓ 选择 · Enter 查看子会话 · Esc 关闭" +
+          (run.status === "running" ? " · x 停止" : ""),
+      )
       return out
     }
 
@@ -218,6 +218,38 @@ export default Plugin.define({
             } catch {
               context.ui.toast.show({ message: "会话不可用（可能已被清理）", variant: "warning" })
             }
+          },
+        },
+        {
+          id: "workflow.panel.stop",
+          bind: "x",
+          run: () => {
+            if (!panelFocused()) return false
+            const sessionID = panelInput?.sessionID ?? activeSession
+            if (!sessionID) return false
+            try {
+              // rpc.stop is only callable on a host that ships the stop method.
+              if (typeof (rpc as any).stop !== "function") {
+                context.ui.toast.show({ message: "当前宿主不支持停止工作流", variant: "warning" })
+                return undefined
+              }
+              const result = (rpc as any).stop({ sessionID }) as Promise<{ stopped?: boolean }>
+              Promise.resolve(result).then(
+                (value) =>
+                  context.ui.toast.show({
+                    message: value?.stopped ? "已停止工作流" : "没有找到运行中的工作流",
+                    variant: value?.stopped ? "info" : "warning",
+                  }),
+                (error: any) =>
+                  context.ui.toast.show({
+                    message: `停止失败：${error?.message ?? error}`,
+                    variant: "warning",
+                  }),
+              )
+            } catch {
+              context.ui.toast.show({ message: "无法停止工作流", variant: "warning" })
+            }
+            return undefined
           },
         },
         { id: "workflow.panel.close", bind: "escape", run: () => (panelFocused() ? void context.ui.panel.close?.() : false) },

@@ -28,6 +28,7 @@ function start() {
   const panelNode = { id: "session-panel" }
   const host = { focused: composer as unknown }
   const calls = { close: 0, open: 0 }
+  const stopped: string[] = []
   const slots: Record<string, (input: any) => unknown> = {}
   const handlers: Record<string, (event: unknown) => void> = {}
   // what the host delivers to the panel slot; focus() asks it to focus the panel
@@ -53,7 +54,13 @@ function start() {
       },
     },
     client: {
-      rpc: () => ({ events: { on: (type: string, handler: (event: unknown) => void) => void (handlers[type] = handler) } }),
+      rpc: () => ({
+        events: { on: (type: string, handler: (event: unknown) => void) => void (handlers[type] = handler) },
+        stop: async (input: { sessionID: string }) => {
+          stopped.push(input.sessionID)
+          return { stopped: true }
+        },
+      }),
     },
     ui: {
       slot: (claim: { append: string; render: (input: unknown) => unknown }) => void (slots[claim.append] = claim.render),
@@ -90,6 +97,7 @@ function start() {
     bound: commands.filter((command) => command.bind),
     run: (id: string) => commands.find((command) => command.id === id)?.run(),
     calls,
+    stopped,
     // the host re-delivers the panel slot input whenever its focus changes
     focusPanel: (focused: boolean) => void slots["session.panel"](panelInput(focused)),
     // a plan for the session the composer is showing arrives from the server part
@@ -147,6 +155,15 @@ test("the /workflow-panel command hands the keyboard to the panel", () => {
   dispose()
 })
 
+test("x stops the run from a focused panel", () => {
+  const { plan, focusPanel, run, stopped, dispose } = start()
+  plan()
+  focusPanel(true)
+  run("workflow.panel.stop")
+  expect(stopped).toEqual(["ses"])
+  dispose()
+})
+
 test("clicking the status strip toggles the panel", () => {
   const { plan, clickStrip, calls, keyboard, dispose } = start()
   plan()
@@ -161,16 +178,21 @@ test("clicking the status strip toggles the panel", () => {
   dispose()
 })
 
-test("the tree marks a stage whose id prefixes another stage", () => {
+test("the tree groups parallel stages by level and shows prerequisites", () => {
   const lines = tree(
     [
       { id: "a", status: "pending" },
-      { id: "a2", status: "done", sessionID: "ses_a2" },
+      { id: "b", status: "pending", deps: ["a"] },
+      { id: "a2", status: "done", deps: ["a"], sessionID: "ses_a2" },
     ],
     -1,
   )
-  expect(lines[0]).toContain("○")
-  expect(lines[1]).toContain("●")
+  const text = lines.join("\n")
+  expect(lines[0]).toBe("第 1 层")
+  expect(text).toContain("第 2 层 · 并行 2")
+  expect(text).toContain("○ a")
+  expect(text).toContain("● a2")
+  expect(text).toContain("← 前置 a")
 })
 
 test("/workflow-panel also focuses a panel that is already showing", () => {

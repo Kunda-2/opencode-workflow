@@ -134,11 +134,9 @@ const TILE: Record<number, string> = {
   [UP | DOWN | LEFT | RIGHT]: "┼",
 }
 
-/** Box-and-arrow chart for the plan the user is asked to approve: one row of
- * boxes per dependency level, stages of the same level side by side. `summaryMax`
- * clips the line under the id; 0 draws bare ids, for a narrow terminal or question. */
-export function renderChart(stages: StageSpec[], summaryMax = 24): string {
-  if (stages.length === 0) return ""
+/** Dependency levels by longest path from a root: stages in the same level can
+ * run in parallel; a stage sits one level past its deepest prerequisite. */
+export function levelsOf(stages: StageSpec[]): StageSpec[][] {
   const byID = new Map(stages.map((stage) => [stage.id, stage]))
   const level = new Map<string, number>()
   const depth = (id: string): number => {
@@ -152,6 +150,15 @@ export function renderChart(stages: StageSpec[], summaryMax = 24): string {
   }
   const levels: StageSpec[][] = []
   for (const stage of stages) (levels[depth(stage.id)] ??= []).push(stage)
+  return levels
+}
+
+/** Box-and-arrow chart for the plan the user is asked to approve: one row of
+ * boxes per dependency level, stages of the same level side by side. `summaryMax`
+ * clips the line under the id; 0 draws bare ids, for a narrow terminal or question. */
+export function renderChart(stages: StageSpec[], summaryMax = 24): string {
+  if (stages.length === 0) return ""
+  const levels = levelsOf(stages)
 
   const GAP = 4
   const boxes = levels.map((row) =>

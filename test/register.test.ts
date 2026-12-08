@@ -11,7 +11,11 @@ function fakeCtx(options: Record<string, unknown> = {}) {
   const commands: Array<Record<string, any>> = []
   const prompts: Array<Record<string, unknown>> = []
   const posted: string[] = []
-  const rpc: Array<{ state: (input: { sessionID: string }) => Promise<{ run: string }> }> = []
+  const rpc: Array<{
+    state: (input: { sessionID: string }) => Promise<{ run: string }>
+    stop: (input: { sessionID: string }) => Promise<{ stopped: boolean }>
+  }> = []
+  const emitted: Array<{ event: string; data: any }> = []
   const ctx = {
     options,
     location: { directory: "/tmp" },
@@ -38,7 +42,14 @@ function fakeCtx(options: Record<string, unknown> = {}) {
     rpc: {
       register: async (_definition: unknown, handlers: (typeof rpc)[number]) => {
         rpc.push(handlers)
-        return { events: { emit: async () => false } }
+        return {
+          events: {
+            emit: async (event: string, data: any) => {
+              emitted.push({ event, data })
+              return false
+            },
+          },
+        }
       },
     },
     storage: {
@@ -47,7 +58,7 @@ function fakeCtx(options: Record<string, unknown> = {}) {
       remove: async () => {},
     },
   }
-  return { ctx: ctx as any, tools, commands, prompts, posted, rpc }
+  return { ctx: ctx as any, tools, commands, prompts, posted, rpc, emitted }
 }
 
 const context = { sessionID: "ses_parent", progress: () => {} }
@@ -61,8 +72,84 @@ test("register adds the plan and run tools plus the command", async () => {
   expect(tools.every((entry) => entry.options.codemode === true)).toBe(true)
   expect(tool(tools, "workflow_plan").input.required).toEqual(["plan"])
   expect(tool(tools, "workflow").input.required).toEqual(["token", "script"])
-  expect(commands).toHaveLength(1)
-  expect(commands[0].name).toBe("workflow")
+  expect(commands.map((entry) => entry.name).sort()).toEqual(["workflow", "workflow-stop"])
+})
+
+test("the stop rpc reports when nothing is running", async () => {
+  const { ctx, rpc } = fakeCtx()
+  await register(ctx)
+  expect(await rpc[0].stop({ sessionID: "ses_parent" })).toEqual({ stopped: false })
+})
+
+test("the stop command refuses when no workflow is running", async () => {
+  const { ctx, commands } = fakeCtx()
+  await register(ctx)
+  const stop = commands.find((entry) => entry.name === "workflow-stop")!
+  await expect(stop.execute({ sessionID: "ses_parent" })).rejects.toThrow("没有运行中的工作流")
+})
+
+test("stop aborts a running workflow, interrupts the subagent and clears the run", async () => {
+  const { ctx, tools, rpc, emitted } = fakeCtx({ agentTimeoutMs: 2000 })
+  let markCreated: () => void = () => {}
+  const created = new Promise<void>((resolve) => (markCreated = resolve))
+  let interrupted = 0
+  ctx.session.create = async () => {
+    markCreated()
+    return { id: "ses_child" }
+  }
+  ctx.session.prompt = async () => {}
+  ctx.session.wait = () => new Promise<void>(() => {})
+  ctx.session.context = async () => []
+  ctx.session.interrupt = async () => {
+    interrupted += 1
+  }
+  await register(ctx)
+
+  const planned = await tool(tools, "workflow_plan").execute({ plan: [{ id: "a" }], ask: false }, context)
+  const token = /token: ([0-9a-f-]+)/.exec(planned.content)![1]
+  const running = tool(tools, "workflow")
+    .execute({ token, script: 'await stage("a", "x"); report(1)', confirmed: true }, context)
+    .catch((error: Error) => error)
+
+  await created
+  expect(await rpc[0].stop({ sessionID: "ses_parent" })).toEqual({ stopped: true })
+  const error = await running
+  expect(error).toBeInstanceOf(Error)
+  expect(error.message).toContain("stopped by the user")
+  expect(interrupted).toBeGreaterThan(0)
+  const last = emitted.filter((entry) => entry.event === "progress").at(-1)
+  expect(JSON.parse(last!.data.run).status).toBe("stopped")
+  // the run released the session, so a second stop finds nothing
+  expect(await rpc[0].stop({ sessionID: "ses_parent" })).toEqual({ stopped: false })
+})
+
+test("aborting the tool call itself stops the run", async () => {
+  const { ctx, tools } = fakeCtx({ agentTimeoutMs: 2000 })
+  let markCreated: () => void = () => {}
+  const created = new Promise<void>((resolve) => (markCreated = resolve))
+  ctx.session.create = async () => {
+    markCreated()
+    return { id: "ses_child" }
+  }
+  ctx.session.prompt = async () => {}
+  ctx.session.wait = () => new Promise<void>(() => {})
+  ctx.session.context = async () => []
+  await register(ctx)
+
+  const planned = await tool(tools, "workflow_plan").execute({ plan: [{ id: "a" }], ask: false }, context)
+  const token = /token: ([0-9a-f-]+)/.exec(planned.content)![1]
+  const controller = new AbortController()
+  const running = tool(tools, "workflow")
+    .execute(
+      { token, script: 'await stage("a", "x"); report(1)', confirmed: true },
+      { ...context, signal: controller.signal },
+    )
+    .catch((error: Error) => error)
+
+  await created
+  controller.abort()
+  const error = await running
+  expect(error.message).toContain("stopped by the user")
 })
 
 test("workflow_plan refuses to run until the user's model and concurrency are given", async () => {
@@ -73,7 +160,7 @@ test("workflow_plan refuses to run until the user's model and concurrency are gi
   )
 })
 
-test("the ask error carries the plan so the question can explain it", async () => {
+test("the ask error carries the overview separately from the question", async () => {
   const { ctx, tools } = fakeCtx()
   await register(ctx)
   const error = await tool(tools, "workflow_plan")
@@ -82,12 +169,14 @@ test("the ask error carries the plan so the question can explain it", async () =
       context,
     )
     .catch((caught: Error) => caught)
-  // the compact chart (ids only, so it fits a question) and the verbatim instruction are what matter
+  // the overview (chart + one line per stage) is shown outside the question, which only asks settings
   expect(error.message).toContain("┌")
   expect(error.message).toContain("▼")
   expect(error.message).toContain("│ scope")
-  expect(error.message).not.toContain("定调研框架") // no summaries in the question copy
-  expect(error.message).toContain("copied verbatim")
+  expect(error.message).toContain("定调研框架")
+  expect(error.message).toContain("OUT of")
+  expect(error.message).toContain("SHORT question")
+  expect(error.message).not.toContain("copied verbatim")
   expect(error.message).toContain("never vzenith/vzenith/deepseek-flash")
 })
 
@@ -205,6 +294,8 @@ test("the command spells out the ask, plan, confirm, run sequence", async () => 
   expect(prompts).toHaveLength(1)
   expect(prompts[0].text).toContain("workflow_plan")
   expect(prompts[0].text).toContain("user's language")
+  expect(prompts[0].text).toContain("SHORT question")
+  expect(prompts[0].text).not.toContain("copied verbatim")
   expect(prompts[0].text).toContain("audit the repo")
   expect(prompts[0].files).toEqual([])
 })

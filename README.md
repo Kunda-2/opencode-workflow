@@ -30,15 +30,14 @@ Config reloads live; no restart needed. Verify with any session: the model shoul
 ## What happens on a run
 
 1. **Declare the plan.** `workflow_plan({ plan: [{ id, summary?, deps? }...] })` validates every stage up
-   front, opens the workflow panel with the full flow, and returns a box-and-arrow chart, a compact flow
-   tree and a Mermaid `flowchart TD`. `summary` is one line in your language saying what that stage does;
-   it is what the panel and the tree show, so write it for every stage. Called without a model and
-   concurrency it answers with the tree and asks for your choice — that answer is the question.
-2. **Ask once.** One question shows the plan you are about to approve — the flow chart copied from
-   `workflow_plan`, goal, one line per stage saying what it produces, what runs in parallel, the final
-   deliverable — together with the default subagent model, the max concurrency (1–16) and optional
-   per-role models. Model IDs are exactly `provider/model` with one slash, as the models list shows
-   them. `ask:false` skips the question.
+   front, opens the workflow panel with the full flow, and returns the plan overview: a box-and-arrow
+   chart plus one line per stage. `summary` is one line in your language saying what that stage does;
+   it is what the panel and the overview show, so write it for every stage. Called without a model and
+   concurrency it fails with that overview and asks for your choice.
+2. **Ask once, separately.** The overview is shown in a normal message (it scrolls, so a long plan is
+   fine); the question dialog only asks for the default subagent model, the max concurrency (1–16) and
+   optional per-role models, with start / adjust / cancel. Model IDs are exactly `provider/model` with
+   one slash, as the models list shows them. `ask:false` skips the question.
 3. **Confirm.** The model calls `workflow_plan` again with your model and concurrency, then runs it when
    you said start. `workflow` refuses to run without your confirmation.
 4. **Run the script.** `workflow({ token, script })` executes the script body. The script calls
@@ -46,6 +45,10 @@ Config reloads live; no restart needed. Verify with any session: the model shoul
    commands. Every stage transition updates the panel and posts a status table (`✓ done / ▶ running /
    · pending`, duration, output tokens, errors) when `progressMessages` allows it.
 5. **Report.** The tool returns the final status table and `report(value)` to the model.
+
+**Stop.** `/workflow-stop`, or focus the panel and press `x`, aborts the run in that session: the
+worker is terminated, in-flight subagent sessions are interrupted and running shells are killed. The
+panel shows `已停止`.
 
 ## Script API
 
