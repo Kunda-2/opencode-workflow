@@ -72,7 +72,11 @@ test("register adds the plan and run tools plus the command", async () => {
   expect(tools.map((entry) => entry.name).sort()).toEqual(["workflow", "workflow_plan"])
   expect(tools.every((entry) => entry.options.codemode === true)).toBe(true)
   expect(tool(tools, "workflow_plan").input.required).toEqual(["plan"])
-  expect(tool(tools, "workflow_plan").input.properties.plan.items.properties.actor.type).toBe("string")
+  const stageProps = tool(tools, "workflow_plan").input.properties.plan.items.properties
+  expect(stageProps.actor.type).toBe("string")
+  expect(stageProps.deliverable.type).toBe("string")
+  expect(stageProps.stop.type).toBe("string")
+  expect(stageProps.budgetMs.type).toBe("integer")
   expect(tool(tools, "workflow").input.required).toEqual(["token", "script"])
   expect(commands.map((entry) => entry.name).sort()).toEqual(["workflow", "workflow-stop"])
 })
@@ -368,6 +372,135 @@ test("a reused actor session is indexed once and mapped to the running stage", a
   await new Promise((resolve) => setTimeout(resolve, 10))
   const index = (await ctx.storage.get("sessions/index")) as Array<{ sessionID: string }>
   expect(index.filter((entry) => entry.sessionID === "ses_shared")).toHaveLength(1)
+})
+
+test("the plan overview shows deliverable, stop condition and budget", async () => {
+  const { ctx, tools } = fakeCtx()
+  await register(ctx)
+  const error = await tool(tools, "workflow_plan")
+    .execute(
+      { plan: [{ id: "a", summary: "one step", deliverable: "a patch", stop: "tests green", budgetMs: 90_000 }] },
+      context,
+    )
+    .catch((caught: Error) => caught)
+
+  expect(error.message).toContain("deliverable: a patch")
+  expect(error.message).toContain("stop: tests green")
+  expect(error.message).toContain("budget 90s")
+})
+
+test("a script cannot turn a budget-incomplete stage into a pass", async () => {
+  const { ctx, tools } = fakeCtx()
+  ctx.session.create = async () => ({ id: "ses_a" })
+  ctx.session.prompt = async () => ({ id: "msg_1", time: { created: 1 } })
+  ctx.session.wait = () => new Promise<void>(() => {})
+  ctx.session.context = async () => []
+  await register(ctx)
+
+  const planned = await tool(tools, "workflow_plan").execute(
+    { plan: [{ id: "a", budgetMs: 25 }], ask: false, name: "unit" },
+    context,
+  )
+  const token = /token: ([0-9a-f-]+)/.exec(planned.content)![1]
+  const error = await tool(tools, "workflow")
+    .execute(
+      { token, script: 'try { await stage("a", "x") } catch {}; report({ ok: true })', confirmed: true },
+      context,
+    )
+    .catch((caught: Error) => caught)
+
+  expect(error).toBeInstanceOf(Error)
+  expect(error.message).toContain("unit incomplete")
+  expect(error.message).toContain("not a pass")
+  expect(error.message).not.toContain("ok in")
+})
+
+test("A overruns, B does not start, and a still-running C is drained into the journal", async () => {
+  const { ctx, tools } = fakeCtx()
+  const store = new Map<string, unknown>()
+  ctx.storage = {
+    get: async (key: string) => store.get(key),
+    set: async (key: string, value: unknown) => {
+      store.set(key, value)
+    },
+    remove: async (key: string) => {
+      store.delete(key)
+    },
+  }
+  let seq = 0
+  const texts = new Map<string, string>()
+  const boundaries = new Map<string, { id: string; created: number }>()
+  let cWaiting = false
+  let aOverranWhileCWaited = false
+  let markCWaiting: () => void = () => {}
+  const cWaitingPromise = new Promise<void>((resolve) => (markCWaiting = resolve))
+  let releaseC: () => void = () => {}
+  const cGate = new Promise<void>((resolve) => (releaseC = resolve))
+
+  ctx.session.create = async () => ({ id: `ses_${++seq}` })
+  ctx.session.prompt = async ({ sessionID, text }: { sessionID: string; text: string }) => {
+    texts.set(sessionID, text)
+    const boundary = { id: `msg_${++seq}`, created: seq }
+    boundaries.set(sessionID, boundary)
+    // Do not start A's budget until C is already waiting: the requirement is
+    // that an already-started independent step is the one finishing later.
+    if (text.startsWith("A")) await cWaitingPromise
+    return { ...boundary, sessionID }
+  }
+  ctx.session.wait = async ({ sessionID }: { sessionID: string }) => {
+    if (texts.get(sessionID)!.startsWith("A")) return new Promise<void>(() => {})
+    cWaiting = true
+    markCWaiting()
+    await cGate
+  }
+  ctx.session.context = async ({ sessionID }: { sessionID: string }) => {
+    const boundary = boundaries.get(sessionID)!
+    const messages: Array<Record<string, any>> = [
+      { id: boundary.id, type: "user", text: texts.get(sessionID), time: { created: boundary.created } },
+    ]
+    if (!texts.get(sessionID)!.startsWith("A")) {
+      messages.push({
+        type: "assistant",
+        content: [{ type: "text", text: "C result" }],
+        time: { created: boundary.created, completed: boundary.created },
+      })
+    }
+    return messages
+  }
+  ctx.session.interrupt = async ({ sessionID }: { sessionID: string }) => {
+    if (!texts.get(sessionID)!.startsWith("A")) return
+    aOverranWhileCWaited = cWaiting
+    // Keep C running after A is stopped: only a worker that drains can still
+    // report C's result before the run ends.
+    setTimeout(() => releaseC(), 50)
+  }
+  await register(ctx)
+
+  const planned = await tool(tools, "workflow_plan").execute(
+    { plan: [{ id: "a", budgetMs: 30 }, { id: "b", deps: ["a"] }, { id: "c" }], ask: false, name: "unit" },
+    context,
+  )
+  const token = /token: ([0-9a-f-]+)/.exec(planned.content)![1]
+  // Direct Promise.all: fail-fast lets the script leave C pending while it
+  // reports the error. The worker must drain C before it exits.
+  const script = [
+    'await Promise.all([stage("a", "A slow"), stage("c", "C slow")])',
+    "report({ ok: true })",
+  ].join("\n")
+  const error = await tool(tools, "workflow")
+    .execute({ token, script, confirmed: true }, context)
+    .catch((caught: Error) => caught)
+
+  expect(aOverranWhileCWaited).toBe(true)
+  expect(error.message).toContain("unit incomplete")
+  expect(error.message).toContain("◑ a")
+  expect(error.message).toContain("✓ c")
+  expect(error.message).toContain("· b")
+
+  // C finished after A was stopped and still reached the journal.
+  const journal = [...store.entries()].find(([key]) => key.startsWith("runs/"))?.[1] as any
+  expect(journal.results.c.text).toBe("C result")
+  expect(journal.results.a).toBeUndefined()
 })
 
 test("a role named after an Object method is not treated as configured", async () => {

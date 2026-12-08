@@ -81,7 +81,11 @@ function isChildCall(body: any): boolean {
   if (messages.some((message: any) => message.tool_calls || message.role === "tool")) return false
   const system = messages.find((message: any) => message.role === "system")
   if (JSON.stringify(system?.content ?? "").includes("You name conversations")) return false
-  return messages.some((message: any) => message.role === "user" && JSON.stringify(message.content).includes("STAGE_TASK"))
+  return messages.some(
+    (message: any) =>
+      message.role === "user" &&
+      (JSON.stringify(message.content).includes("STAGE_TASK") || JSON.stringify(message.content).includes("SLOW_TASK")),
+  )
 }
 
 test(
@@ -138,6 +142,30 @@ test(
     const final = JSON.stringify(mock.requests.at(-1))
     expect(final).toContain("msg_")
     expect(final).toContain("boundaries")
+  },
+  120_000,
+)
+
+test(
+  "a stage over budget is incomplete; B does not start and C keeps its result",
+  async () => {
+    mock = startMockLLM()
+    const { code, output } = await runOpencode(mock.url, "budget run")
+
+    expect(code).toBe(0)
+    expect(output).toContain("WORKFLOW_FINISHED: ok")
+
+    const children = mock.requests.filter(isChildCall).map((body) => JSON.stringify(body))
+    expect(children.some((body) => body.includes("SLOW_TASK"))).toBe(true)
+    expect(children.some((body) => body.includes("STAGE_TASK c"))).toBe(true)
+    // B depends on the incomplete A, so it never gets a model call.
+    expect(children.some((body) => body.includes("STAGE_TASK b"))).toBe(false)
+
+    // The parent learned the run was incomplete, not successful, and C stayed done.
+    const final = JSON.stringify(mock.requests.at(-1))
+    expect(final).toContain("incomplete")
+    expect(final).toContain("not a pass")
+    expect(final).toContain("✓ c")
   },
   120_000,
 )

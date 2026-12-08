@@ -8,10 +8,16 @@ export interface StageSpec {
   /** Stages that name the same actor share one session and run serially. Only
    * an explicit actor opts in; role still selects the model. */
   actor?: string
+  /** The concrete output this step must produce, appended to its prompt. */
+  deliverable?: string
+  /** When the step may stop; appended to its prompt. */
+  stop?: string
+  /** Optional per-step time budget. Overrun marks the step incomplete, not failed. */
+  budgetMs?: number
   deps?: string[]
 }
 
-export type StageStatus = "pending" | "running" | "done" | "failed"
+export type StageStatus = "pending" | "running" | "done" | "failed" | "incomplete"
 
 export interface StageState extends StageSpec {
   status: StageStatus
@@ -38,6 +44,12 @@ export function normalizeStages(specs: StageSpec[]): StageSpec[] {
     for (const dep of spec.deps ?? []) {
       if (!seen.has(dep)) throw new Error(`plan(): stage "${spec.id}" depends on unknown stage "${dep}"`)
       if (dep === spec.id) throw new Error(`plan(): stage "${spec.id}" depends on itself`)
+    }
+    if (
+      spec.budgetMs !== undefined &&
+      !(typeof spec.budgetMs === "number" && Number.isFinite(spec.budgetMs) && spec.budgetMs > 0)
+    ) {
+      throw new Error(`plan(): stage "${spec.id}" budgetMs must be a positive number of milliseconds`)
     }
   }
   assertAcyclic(specs)
@@ -264,17 +276,21 @@ export function renderMermaid(stages: StageState[]): string {
   return ["flowchart TD", ...nodes, ...edges.filter(Boolean)].join("\n")
 }
 
-const MARK: Record<StageStatus, string> = { pending: "·", running: "▶", done: "✓", failed: "✗" }
+const MARK: Record<StageStatus, string> = { pending: "·", running: "▶", done: "✓", failed: "✗", incomplete: "◑" }
 
 export function renderStatus(stages: StageState[]): string {
   const done = stages.filter((stage) => stage.status === "done").length
   const failed = stages.filter((stage) => stage.status === "failed").length
-  const head = `progress ${done + failed}/${stages.length}`
+  const incomplete = stages.filter((stage) => stage.status === "incomplete").length
+  const head = `progress ${done + failed + incomplete}/${stages.length}${incomplete ? ` · ${incomplete} incomplete` : ""}`
   const lines = stages.map((stage) => {
     const mark = stage.status === "done" && stage.cached ? "↺" : MARK[stage.status]
     const bits = [mark, stage.id.padEnd(22), stage.agent ?? ""].filter(Boolean).join(" ")
     const stats = [
       stage.cached ? "cached" : stage.status === "done" && stage.durationMs !== undefined ? `${(stage.durationMs / 1000).toFixed(1)}s` : "",
+      stage.status === "incomplete"
+        ? `incomplete${stage.budgetMs ? ` · budget ${Math.max(1, Math.round(stage.budgetMs / 1000))}s` : ""}`
+        : "",
       stage.tokens && stage.tokens.output > 0 ? `${stage.tokens.output} out-tok` : "",
       stage.error ? `error: ${stage.error.slice(0, 80)}` : "",
     ]

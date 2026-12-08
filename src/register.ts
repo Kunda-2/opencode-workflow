@@ -25,12 +25,18 @@ Call it before you ask anything: it validates the plan and, without the user's m
 returns the plan overview (a box-and-arrow chart plus one line per stage). Show that overview to the
 user in a normal message — it scrolls — and keep it out of the question dialog.
 
-Pass the whole plan up front: plan is an array of { id, summary?, agent?, role?, model?, actor?, deps? }
+Pass the whole plan up front: plan is an array of
+{ id, summary?, agent?, role?, model?, actor?, deliverable?, stop?, budgetMs?, deps? }
 (deps list the stage ids a stage waits for). summary is one line in the user's language saying what
 that stage does and produces: the panel and the overview show it, so write it for every stage. actor
 is optional and only when stages should share one session (for example a reviewer that reads its own
 previous stage): stages naming the same actor run one at a time in one session and must use the same
 agent and model; role still selects the model. Omit actor for a fresh session per stage.
+deliverable is the concrete output of that step and stop is when it may stop; both are appended to
+the step's prompt. budgetMs is an optional per-step time budget in milliseconds: when it runs out the
+step is marked incomplete (not passed), its session is kept, and stages that depend on it do not
+start. Only the plan sets the budget; a script cannot extend it. Omit budgetMs to keep the configured
+agent timeout.
 
 Then ask exactly once with the question tool, in the user's language, a SHORT question that only asks
 for: (1) the default subagent model, (2) the max concurrency 1-16, (3) optional "role=provider/model"
@@ -47,7 +53,8 @@ const RUN_DESCRIPTION = `Run a confirmed workflow plan with a JavaScript script.
 
 The script body is an async function. The plan is already declared by workflow_plan; do not declare it again.
 - await stage(id, prompt, { model?, role?, agent?, actor? }) -> {sessionID, boundary, text, tokens, cost}
-  (actor is normally declared in the plan; stages sharing it reuse one session and run serially)
+  (actor is normally declared in the plan; stages sharing it reuse one session and run serially.
+  Call each planned stage once per run: a duplicate while running or after it finished is rejected.)
 - await parallel(items, fn, { concurrency }) -> results in input order
 - await pipeline(items, fn) -> results in input order, one at a time
 - await run(command, { cwd?, timeoutMs?, allowFailure? }) -> { code, stdout, stderr }
@@ -210,7 +217,10 @@ export async function register(ctx: any) {
       ...stages.map((stage) => {
         const after = stage.deps?.length ? ` (after ${stage.deps.join(", ")})` : ""
         const actor = stage.actor ? ` (actor @${stage.actor})` : ""
-        return `- ${stage.id}${stage.summary ? ` — ${stage.summary}` : ""}${after}${actor}`
+        const budget = stage.budgetMs ? ` (budget ${Math.max(1, Math.round(stage.budgetMs / 1000))}s)` : ""
+        const deliverable = stage.deliverable ? `\n    deliverable: ${stage.deliverable}` : ""
+        const stop = stage.stop ? `\n    stop: ${stage.stop}` : ""
+        return `- ${stage.id}${stage.summary ? ` — ${stage.summary}` : ""}${after}${actor}${budget}${deliverable}${stop}`
       }),
     ].join("\n")
 
@@ -225,7 +235,8 @@ export async function register(ctx: any) {
           name: { type: "string", description: "Short label for this workflow." },
           plan: {
             type: "array",
-            description: "Every stage up front: { id, agent?, role?, model?, deps? }.",
+            description:
+              "Every stage up front: { id, summary?, agent?, role?, model?, actor?, deliverable?, stop?, budgetMs?, deps? }.",
             items: {
               type: "object",
               properties: {
@@ -238,6 +249,19 @@ export async function register(ctx: any) {
                   type: "string",
                   description:
                     "Optional. Stages naming the same actor reuse one session, serially, and must keep the same agent/model; omit for a fresh session.",
+                },
+                deliverable: {
+                  type: "string",
+                  description: "One line: the concrete output this step must produce. Appended to its prompt.",
+                },
+                stop: {
+                  type: "string",
+                  description: "One line: when this step may stop. Appended to its prompt.",
+                },
+                budgetMs: {
+                  type: "integer",
+                  description:
+                    "Optional per-step time budget in milliseconds. Overrun marks the step incomplete (not passed) and keeps its session; dependent stages do not start.",
                 },
                 deps: { type: "array", items: { type: "string" } },
               },
@@ -488,10 +512,23 @@ export async function register(ctx: any) {
             if (stopped) {
               throw new Error(`${name} stopped by the user. Do not restart unless the user asks.`)
             }
+            // A budget overrun is an incomplete run, not a failure to retry; the
+            // journal stays so completed independent stages keep their results.
+            if (stages.some((stage) => stage.status === "incomplete")) {
+              throw new Error(incompleteMessage(name, stages))
+            }
             const message = error instanceof Error ? error.message : String(error)
             throw new Error(
               `${name} failed after ${host.stats.agents} agent(s), ${host.stats.commands} command(s): ${message}`,
             )
+          }
+
+          // A script may catch the incomplete error and report success; the run
+          // still must not pass. Keep the journal so completed stages are cached.
+          if (stages.some((stage) => stage.status === "incomplete")) {
+            emitProgress?.(snapshot("failed"))
+            await persist("failed")
+            throw new Error(incompleteMessage(name, stages))
           }
 
           emitProgress?.(snapshot("done"))
@@ -568,6 +605,21 @@ export async function register(ctx: any) {
       },
     })
   })
+}
+
+/** The tool error for a run with a stage that ran out of budget. */
+function incompleteMessage(name: string, stages: StageState[]): string {
+  const detail = stages
+    .filter((stage) => stage.status === "incomplete")
+    .map((stage) => {
+      const budget = stage.budgetMs ? ` (${Math.max(1, Math.round(stage.budgetMs / 1000))}s budget)` : ""
+      return `stage "${stage.id}"${budget}`
+    })
+    .join(", ")
+  return (
+    `${name} incomplete: ${detail} ran out of time budget. This is not a pass; the stage ` +
+    `session was kept and stages that depend on it were not started.\n\n${renderStatus(stages)}`
+  )
 }
 
 function numberOption(value: unknown, fallback: number): number {

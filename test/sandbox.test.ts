@@ -82,6 +82,27 @@ test("parallel stops starting new items after a failure", async () => {
   expect(started).toBe(1)
 })
 
+test("parallel drains already-started items before surfacing a failure", async () => {
+  const fake = host()
+  const result = await runWorkflowScript(
+    `try {
+       await parallel(["a", "c"], async (id) => {
+         if (id === "a") throw new Error("A failed")
+         log("c start")
+         await sleep(40)
+         log("c end")
+         return id
+       })
+     } catch (error) {
+       log("caught " + error.message)
+     }
+     log("after")`,
+    fake,
+  )
+  // c end must come before the failure surfaces, not after the script moved on.
+  expect(result.logs).toEqual(["c start", "c end", "caught A failed", "after"])
+})
+
 test("pipeline runs items one at a time in order", async () => {
   const running: string[] = []
   const fake = host({

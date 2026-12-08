@@ -63,7 +63,7 @@ export interface RunSnapshot {
     model?: string
     actor?: string
     deps?: string[]
-    status: "pending" | "running" | "done" | "failed"
+    status: "pending" | "running" | "done" | "failed" | "incomplete"
     cached?: boolean
     sessionID?: string
     durationMs?: number

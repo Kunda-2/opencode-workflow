@@ -27,6 +27,31 @@ test("a worker run reports results, logs and events", async () => {
   expect(events).toEqual(["plan", "stage", "stage", "stage", "stage"])
 })
 
+test("the worker drains a stage the script left pending before reporting", async () => {
+  const results: string[] = []
+  const result = await runWorkflow({
+    script: `
+      try { await Promise.all([stage("a", "A"), stage("c", "C")]) } catch {}
+      report("done")`,
+    concurrency: 2,
+    plan: [{ id: "a" }, { id: "c" }],
+    timeoutMs: 5000,
+    host: {
+      agent: async (prompt) => {
+        if (prompt === "A") throw new Error("A failed")
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        return { ...agentReply, text: "C result" }
+      },
+      run: async () => runResult,
+    },
+    onStageResult: (id) => results.push(id),
+  })
+
+  expect(result.report).toBe("done")
+  // C was still running when the script reported; it must not be lost when the worker exits.
+  expect(results).toEqual(["c"])
+})
+
 test("host errors surface to the script and the caller", async () => {
   const failure = runWorkflow({
     script: `await agent("x")`,

@@ -8,8 +8,15 @@ const [runs, setRuns] = createSignal<Record<string, RunSnapshot>>({})
 const [now, setNow] = createSignal(Date.now())
 const [selected, setSelected] = createSignal(0)
 
-const MARK: Record<string, string> = { pending: "○", running: "◐", done: "●", failed: "✗" }
-const HEAD: Record<string, string> = { planned: "待确认", running: "运行中", done: "已完成", failed: "失败", stopped: "已停止" }
+const MARK: Record<string, string> = { pending: "○", running: "◐", done: "●", failed: "✗", incomplete: "◑" }
+const HEAD: Record<string, string> = {
+  planned: "待确认",
+  running: "运行中",
+  done: "已完成",
+  failed: "失败",
+  stopped: "已停止",
+  incomplete: "未完成",
+}
 
 function dots(done: number, total: number): string {
   if (!total) return ""
@@ -68,7 +75,9 @@ export default Plugin.define({
       const run = sessionID ? runs()[sessionID] : undefined
       if (!run) return ["这个会话还没有工作流。", "", "让助手先用 workflow_plan 创建一个。"]
       const stages = Array.isArray(run.stages) ? run.stages : []
-      const finished = stages.filter((stage) => stage.status === "done" || stage.status === "failed").length
+      const finished = stages.filter(
+        (stage) => stage.status === "done" || stage.status === "failed" || stage.status === "incomplete",
+      ).length
       const pick = stages.length ? Math.min(selected(), stages.length - 1) : -1
       const stage = stages[pick]
 
@@ -122,7 +131,9 @@ export default Plugin.define({
       const run = () => (props.sessionID ? runs()[props.sessionID] : undefined)
       const active = () => run()?.status === "running" || run()?.status === "planned"
       const finished = () =>
-        run()?.stages?.filter((stage) => stage.status === "done" || stage.status === "failed").length ?? 0
+        run()?.stages?.filter(
+          (stage) => stage.status === "done" || stage.status === "failed" || stage.status === "incomplete",
+        ).length ?? 0
       const runningID = () => run()?.stages?.find((stage) => stage.status === "running")?.id ?? ""
       const head = () => (run()?.status === "planned" ? "○ 待确认 " : "◐ ")
       const line = () =>

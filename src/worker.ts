@@ -26,8 +26,9 @@ parentPort?.on("message", async (message: any) => {
   }
   if (message?.type !== "run") return
 
+  let stages: ReturnType<typeof createStages> | undefined
   try {
-    const stages = createStages(
+    stages = createStages(
       (prompt, options) => call("agent", [prompt, options]),
       (event, states) => parentPort?.postMessage({ type: "event", event, stages: states }),
       {
@@ -45,8 +46,13 @@ parentPort?.on("message", async (message: any) => {
       stage: stages.stage,
       log: (line) => parentPort?.postMessage({ type: "log", line }),
     }, { filename: message.filename, concurrency: message.concurrency })
+    // A script can start a stage and lose its promise (a fail-fast Promise.all
+    // was the common case). Let that work finish and report before the worker
+    // exits, so the main thread keeps its result.
+    await stages.drain()
     parentPort?.postMessage({ type: "done", result: jsonSafe(result) })
   } catch (error) {
+    await stages?.drain()
     parentPort?.postMessage({ type: "error", message: error instanceof Error ? error.message : String(error) })
   }
 })

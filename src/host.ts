@@ -112,12 +112,20 @@ export function createHost(ctx: PluginContext, config: HostConfig): Host {
         const inbox = await ctx.session.prompt({ sessionID, text: prompt })
         const boundary = boundaryOf(inbox)
         if (!boundary.id) throw new Error(`session ${sessionID} did not return the user message id`)
+        // A declared stage budget replaces the default per-agent timeout for this
+        // turn only, so every step (including a same-actor step) has its own. The
+        // clock starts here, after the session exists and the prompt is queued
+        // (and after any same-actor queue wait), so it covers the agent run.
+        const budgetMs =
+          typeof options.budgetMs === "number" && Number.isFinite(options.budgetMs) && options.budgetMs > 0
+            ? options.budgetMs
+            : undefined
         // One flag per call: once the deadline or the abort wins, the polling
         // coroutine left behind must stop instead of spinning until exit.
         const live = { value: true }
         const messages = await withDeadline(
           collectResult(ctx, sessionID, boundary, live),
-          config.agentTimeoutMs || 600_000,
+          budgetMs ?? (config.agentTimeoutMs || 600_000),
           config.signal,
           () => {
             // An older runtime without interrupt must still time out, not throw
@@ -131,6 +139,7 @@ export function createHost(ctx: PluginContext, config: HostConfig): Host {
           },
           sessionID,
           live,
+          budgetMs !== undefined,
         )
         const result = readResult(messages, agentID, sessionID, boundary.id)
         if (slot) slot.keep = slot.keep || options.keep === true
@@ -276,13 +285,17 @@ async function withDeadline(
   onExpire: () => void,
   sessionID: string,
   live: { value: boolean },
+  budget = false,
 ): Promise<Array<Record<string, any>>> {
   let timer: ReturnType<typeof setTimeout> | undefined
   let onAbort: (() => void) | undefined
   const expire = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       onExpire()
-      reject(new Error(`agent timed out after ${Math.round(timeoutMs / 1000)}s (session ${sessionID})`))
+      // The prefix is the durable signal across the worker boundary: the worker
+      // only sees error.message, and it turns this into an incomplete stage.
+      const reason = budget ? "stage budget exceeded" : "agent timed out"
+      reject(new Error(`${reason} after ${Math.round(timeoutMs / 1000)}s (session ${sessionID})`))
     }, timeoutMs)
   })
   const aborted = new Promise<never>((_, reject) => {

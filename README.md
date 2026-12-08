@@ -29,11 +29,13 @@ Config reloads live; no restart needed. Verify with any session: the model shoul
 
 ## What happens on a run
 
-1. **Declare the plan.** `workflow_plan({ plan: [{ id, summary?, deps? }...] })` validates every stage up
-   front, opens the workflow panel with the full flow, and returns the plan overview: a box-and-arrow
-   chart plus one line per stage. `summary` is one line in your language saying what that stage does;
-   it is what the panel and the overview show, so write it for every stage. Called without a model and
-   concurrency it fails with that overview and asks for your choice.
+1. **Declare the plan.** `workflow_plan({ plan: [{ id, summary?, deliverable?, stop?, budgetMs?, deps? }...] })`
+   validates every stage up front, opens the workflow panel with the full flow, and returns the plan
+   overview: a box-and-arrow chart plus one line per stage. `summary` is one line in your language
+   saying what that stage does; it is what the panel and the overview show, so write it for every
+   stage. `deliverable` is the concrete output and `stop` is when the step may stop; both are
+   appended to that step's prompt. `budgetMs` is an optional per-step time budget. Called without a
+   model and concurrency it fails with that overview and asks for your choice.
 2. **Ask once, separately.** The overview is shown in a normal message (it scrolls, so a long plan is
    fine); the question dialog only asks for the default subagent model, the max concurrency (1–16) and
    optional per-role models, with start / adjust / cancel. Model IDs are exactly `provider/model` with
@@ -57,8 +59,9 @@ Everything below is available inside it:
 
 | Call | Returns | Notes |
 | --- | --- | --- |
-| `await stage(id, prompt, { agent?, model?, role?, actor?, title?, keep? })` | `{ sessionID, boundary, agent, text, tokens, cost }` | Runs one declared stage: creates a real session (or reuses its actor's), sends the prompt, waits for idle, returns the last assistant text. Dependencies must be finished first. `boundary` is the user message that opened this turn. |
+| `await stage(id, prompt, { agent?, model?, role?, actor?, title?, keep? })` | `{ sessionID, boundary, agent, text, tokens, cost }` | Runs one declared stage: creates a real session (or reuses its actor's), sends the prompt, waits for idle, returns the last assistant text. Dependencies must be finished first. Each planned stage may be called once per run: a duplicate while it is running or after it finished is rejected (a resumed run's cached result is still read by the first call). `boundary` is the user message that opened this turn. |
 | `actor?` in a stage | — | Stages naming the same actor reuse one session within the run and run serially. Different actors, or no actor, get separate sessions. The actor's agent and resolved model must stay the same (a role still selects the model), and a timed-out or interrupted turn is not reused. |
+| `deliverable?` / `stop?` / `budgetMs?` in a stage | — | Appended to the step's prompt as a stage contract. `budgetMs` is the plan's per-step budget; the script cannot extend it. A plan without `budgetMs` keeps `agentTimeoutMs`. |
 | `await agent(prompt, {...})` | same | Ad-hoc session not in the plan (no diagram entry, no progress row). |
 | `await parallel(items, fn, { concurrency })` | results in input order | Capped fan-out, default from the user's answer. A failure stops new items from starting. |
 | `await pipeline(items, fn)` | results in input order | One item at a time. |
@@ -81,7 +84,7 @@ workflow_plan({
     { id: "plan", agent: "build", summary: "把改动拆成两组审查范围" },
     { id: "review:a", role: "review", deps: ["plan"], summary: "审查第一组文件" },
     { id: "review:b", role: "review", deps: ["plan"], summary: "审查第二组文件" },
-    { id: "tests", deps: ["plan"], summary: "跑测试套件" },
+    { id: "tests", deps: ["plan"], summary: "跑测试套件", deliverable: "测试命令与结果", stop: "测试跑完或首次失败", budgetMs: 600000 },
     { id: "synth", agent: "build", deps: ["review:a", "review:b", "tests"], summary: "汇总发现与测试结果" },
   ],
 })
@@ -141,6 +144,12 @@ report({
   the session ID in the error.
 - Agent and shell calls go through `permission.assert` with the `subagent` and `shell` actions, so your
   permission rules and approvals apply.
+- A stage that runs past its `budgetMs` is marked **incomplete**, not passed and not failed to retry:
+  its session is kept, dependencies do not start, and stages already running independently finish and
+  keep their results. The run is not a pass even if the script catches the error and reports; a
+  resumed run reruns the incomplete stage. The budget clock starts when that step's turn starts
+  running (after its session is created, its prompt queued, and any same-actor queue wait), so queue
+  time is not charged to the step. Without `budgetMs` the configured `agentTimeoutMs` applies.
 - A failed run is resumable by default (`resume: false` disables it): stage results are journaled under
   the plan, script, model and concurrency, and a later attempt with the same plan and script skips the
   stages that already finished (`↺ cached`). A finished run clears its journal. Sessions never carry

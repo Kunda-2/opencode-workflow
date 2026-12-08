@@ -382,6 +382,37 @@ test("a reused actor keeps the same identity, and role still selects the model",
   expect(created).toHaveLength(1)
 })
 
+test("a stage budget overrun reports incomplete, keeps the session and is not reused", async () => {
+  const { ctx, created, removed } = makeCtx()
+  ctx.session.wait = () => new Promise<void>(() => {})
+  const host = createHost(ctx, config)
+
+  const first = await host.agent("slow", { actor: "x", budgetMs: 30, stageID: "a" }).catch((failure: Error) => failure)
+  expect(String(first)).toContain("stage budget exceeded")
+  expect(String(first)).toContain("session ses_1")
+  expect(removed).toEqual([])
+
+  // a budget-incomplete actor turn is not reused for the next step
+  const second = await host.agent("next", { actor: "x", budgetMs: 30 }).catch((failure: Error) => failure)
+  expect(String(second)).toContain("session ses_2")
+  expect(created).toHaveLength(2)
+})
+
+test("each same-actor step applies its own budget", async () => {
+  const { ctx, created } = makeCtx()
+  let waits = 0
+  ctx.session.wait = () => (++waits === 1 ? new Promise<void>(() => {}) : Promise.resolve())
+  const host = createHost(ctx, config)
+
+  const first = await host.agent("one", { actor: "x", budgetMs: 30 }).catch((failure: Error) => failure.message)
+  expect(first).toContain("stage budget exceeded")
+
+  // The first step spent its 30ms budget; the next step still gets its own 5s.
+  const second = await host.agent("two", { actor: "x", budgetMs: 5_000 })
+  expect(second.text).toBe("done")
+  expect(created).toHaveLength(2)
+})
+
 test("an actor turn that times out is not reused", async () => {
   const { ctx, created } = makeCtx()
   let release = false

@@ -35,6 +35,11 @@ export function startMockLLM(options: { failStageOnce?: boolean } = {}): MockLLM
       const userText = lastUserText(body)
       const toolText = toolResults(body)
 
+      if (userText.includes("SLOW_TASK")) {
+        // Longer than the plan's 500ms budget, so the host has to interrupt it.
+        await new Promise((resolve) => setTimeout(resolve, 2000))
+        return sse([chunk({ role: "assistant", content: "CHILD_OUTPUT" }, null), chunk({}, "stop")])
+      }
       if (userText.includes("STAGE_TASK")) {
         if (failStageTwo && userText.includes("STAGE_TASK two")) {
           return new Response("mock stage failure", { status: 400 })
@@ -45,8 +50,16 @@ export function startMockLLM(options: { failStageOnce?: boolean } = {}): MockLLM
         return sse([chunk({ role: "assistant", content: "mock title" }, null), chunk({}, "stop")])
       }
 
-      const parallel = /parallel/i.test(userText)
-      const sharedActor = /actor run/i.test(userText)
+      // Plan and script are chosen from all user-role messages: the request that
+      // carries the plan token ends with the tool result, not the user's words.
+      // Exclude the system prompt, which may mention "parallel" itself.
+      const userMessages = (body.messages ?? [])
+        .filter((message: any) => message.role === "user")
+        .map((message: any) => JSON.stringify(message.content))
+        .join("\n")
+      const parallel = /parallel/i.test(userMessages)
+      const sharedActor = /actor run/i.test(userMessages)
+      const budgetRun = /budget run/i.test(userMessages)
       const plan = parallel
         ? [{ id: "a" }, { id: "b" }]
         : sharedActor
@@ -54,27 +67,46 @@ export function startMockLLM(options: { failStageOnce?: boolean } = {}): MockLLM
               { id: "a", actor: "shared" },
               { id: "b", actor: "shared", deps: ["a"] },
             ]
-          : [{ id: "a" }, { id: "b", deps: ["a"] }]
+          : budgetRun
+            ? [
+                {
+                  id: "a",
+                  budgetMs: 500,
+                  deliverable: "the slow task result",
+                  stop: "when the slow task returns",
+                },
+                { id: "b", deps: ["a"] },
+                { id: "c" },
+              ]
+            : [{ id: "a" }, { id: "b", deps: ["a"] }]
       const script = parallel
         ? [
             'const out = await parallel(["a", "b"], (id) => stage(id, "STAGE_TASK " + id))',
             "report({ texts: out.map((item) => item.text) })",
           ].join("\n")
-        : [
-            'const one = await stage("a", "STAGE_TASK one")',
-            'const two = await stage("b", "STAGE_TASK two")',
-            ...(sharedActor
-              ? [
-                  'if (one.sessionID !== two.sessionID) throw new Error("actor did not reuse one session")',
-                  'if (!one.boundary || !two.boundary) throw new Error("stage result has no message boundary")',
-                  'if (one.boundary === two.boundary) throw new Error("reused stages share one boundary")',
-                ]
-              : []),
-            "report({ texts: [one.text, two.text], sessions: [one.sessionID, two.sessionID], boundaries: [one.boundary, two.boundary] })",
-          ].join("\n")
+        : budgetRun
+          ? [
+              'let first = ""',
+              'try { await parallel(["a", "c"], (id) => stage(id, id === "a" ? "SLOW_TASK" : "STAGE_TASK c")) } catch (e) { first = String(e) }',
+              'let second = ""',
+              'try { await stage("b", "STAGE_TASK b") } catch (e) { second = String(e) }',
+              "report({ first, second })",
+            ].join("\n")
+          : [
+              'const one = await stage("a", "STAGE_TASK one")',
+              'const two = await stage("b", "STAGE_TASK two")',
+              ...(sharedActor
+                ? [
+                    'if (one.sessionID !== two.sessionID) throw new Error("actor did not reuse one session")',
+                    'if (!one.boundary || !two.boundary) throw new Error("stage result has no message boundary")',
+                    'if (one.boundary === two.boundary) throw new Error("reused stages share one boundary")',
+                  ]
+                : []),
+              "report({ texts: [one.text, two.text], sessions: [one.sessionID, two.sessionID], boundaries: [one.boundary, two.boundary] })",
+            ].join("\n")
 
       const token = /token: ([0-9a-f-]+)/.exec(toolText)?.[1]
-      if (token && !/e2e: ok in|e2e failed after/.test(toolText)) {
+      if (token && !/e2e: ok in|e2e failed after|e2e incomplete/.test(toolText)) {
         // second step: the plan is confirmed, start the run
         runCalls += 1
         failStageTwo = options.failStageOnce === true && runCalls === 1

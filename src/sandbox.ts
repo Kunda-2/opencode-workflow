@@ -12,6 +12,9 @@ export interface AgentOptions {
   /** Internal: stage id, so the host can attribute the created session. It must
    * stay a plain string: options cross a structured-clone boundary. */
   stageID?: string
+  /** Internal: the stage plan's budget. Stages always overwrite this from the
+   * plan, so a script cannot extend a step's budget. Plain number for the clone. */
+  budgetMs?: number
 }
 
 export interface AgentResult {
@@ -157,7 +160,12 @@ function makeParallel(defaultLimit: number) {
       }
     }
 
-    await Promise.all(Array.from({ length: Math.min(limit, list.length) }, worker))
+    // Drain: a failure stops new items, but every item already running must
+    // settle before the error surfaces, or a caller that catches it could let
+    // the worker exit while those calls still have results to report.
+    const settled = await Promise.allSettled(Array.from({ length: Math.min(limit, list.length) }, worker))
+    const failure = settled.find((entry) => entry.status === "rejected")
+    if (failure) throw (failure as PromiseRejectedResult).reason
     return results
   }
 }

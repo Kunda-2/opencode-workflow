@@ -16,6 +16,28 @@ test("plan validation rejects duplicates, unknown deps and cycles", () => {
   expect(() => normalizeStages([{ id: "a", deps: ["b"] }, { id: "b", deps: ["a"] }])).toThrow("cycle")
 })
 
+test("a stage budget must be a positive number of milliseconds", () => {
+  expect(() => normalizeStages([{ id: "a", budgetMs: 0 }])).toThrow("budgetMs")
+  expect(() => normalizeStages([{ id: "a", budgetMs: -1 }])).toThrow("budgetMs")
+  expect(() => normalizeStages([{ id: "a", budgetMs: Number.NaN }])).toThrow("budgetMs")
+  expect(normalizeStages([{ id: "a", budgetMs: 1500 }])[0].budgetMs).toBe(1500)
+})
+
+test("an incomplete stage is shown as incomplete and counted as settled", () => {
+  const stages = normalizeStages([
+    { id: "a", budgetMs: 1500 },
+    { id: "b", deps: ["a"] },
+  ]).map((spec) => ({ ...spec, status: "pending" as const }))
+  stages[0].status = "incomplete"
+  stages[0].error = "stage budget exceeded after 2s"
+  const status = renderStatus(stages)
+  expect(status.split("\n")[0]).toBe("progress 1/2 · 1 incomplete")
+  expect(status).toContain("◑ a")
+  expect(status).toContain("budget 2s")
+  expect(status).toContain("stage budget exceeded")
+  expect(status).toContain("· b")
+})
+
 test("the flow nests stages under their first dependency", () => {
   expect(renderFlow(staged()).split("\n")).toEqual([
     "plan (build)",
