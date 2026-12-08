@@ -30,6 +30,7 @@ function fakeCtx(options: Record<string, unknown> = {}) {
     session: {
       prompt: async (input: Record<string, unknown>) => {
         prompts.push(input)
+        return { id: "msg_1", sessionID: "ses_child", time: { created: 1 } }
       },
       synthetic: async (input: { text: string }) => {
         posted.push(input.text)
@@ -71,6 +72,7 @@ test("register adds the plan and run tools plus the command", async () => {
   expect(tools.map((entry) => entry.name).sort()).toEqual(["workflow", "workflow_plan"])
   expect(tools.every((entry) => entry.options.codemode === true)).toBe(true)
   expect(tool(tools, "workflow_plan").input.required).toEqual(["plan"])
+  expect(tool(tools, "workflow_plan").input.properties.plan.items.properties.actor.type).toBe("string")
   expect(tool(tools, "workflow").input.required).toEqual(["token", "script"])
   expect(commands.map((entry) => entry.name).sort()).toEqual(["workflow", "workflow-stop"])
 })
@@ -90,15 +92,17 @@ test("the stop command refuses when no workflow is running", async () => {
 
 test("stop aborts a running workflow, interrupts the subagent and clears the run", async () => {
   const { ctx, tools, rpc, emitted } = fakeCtx({ agentTimeoutMs: 2000 })
-  let markCreated: () => void = () => {}
-  const created = new Promise<void>((resolve) => (markCreated = resolve))
+  let markWaiting: () => void = () => {}
+  // Resolve when the turn reaches wait, so the abort lands while it is running
+  // rather than in the gap before the prompt.
+  const waiting = new Promise<void>((resolve) => (markWaiting = resolve))
   let interrupted = 0
-  ctx.session.create = async () => {
-    markCreated()
-    return { id: "ses_child" }
+  ctx.session.create = async () => ({ id: "ses_child" })
+  ctx.session.prompt = async () => ({ id: "msg_1", time: { created: 1 } })
+  ctx.session.wait = () => {
+    markWaiting()
+    return new Promise<void>(() => {})
   }
-  ctx.session.prompt = async () => {}
-  ctx.session.wait = () => new Promise<void>(() => {})
   ctx.session.context = async () => []
   ctx.session.interrupt = async () => {
     interrupted += 1
@@ -111,7 +115,7 @@ test("stop aborts a running workflow, interrupts the subagent and clears the run
     .execute({ token, script: 'await stage("a", "x"); report(1)', confirmed: true }, context)
     .catch((error: Error) => error)
 
-  await created
+  await waiting
   expect(await rpc[0].stop({ sessionID: "ses_parent" })).toEqual({ stopped: true })
   const error = await running
   expect(error).toBeInstanceOf(Error)
@@ -125,14 +129,14 @@ test("stop aborts a running workflow, interrupts the subagent and clears the run
 
 test("aborting the tool call itself stops the run", async () => {
   const { ctx, tools } = fakeCtx({ agentTimeoutMs: 2000 })
-  let markCreated: () => void = () => {}
-  const created = new Promise<void>((resolve) => (markCreated = resolve))
-  ctx.session.create = async () => {
-    markCreated()
-    return { id: "ses_child" }
+  let markWaiting: () => void = () => {}
+  const waiting = new Promise<void>((resolve) => (markWaiting = resolve))
+  ctx.session.create = async () => ({ id: "ses_child" })
+  ctx.session.prompt = async () => ({ id: "msg_1", time: { created: 1 } })
+  ctx.session.wait = () => {
+    markWaiting()
+    return new Promise<void>(() => {})
   }
-  ctx.session.prompt = async () => {}
-  ctx.session.wait = () => new Promise<void>(() => {})
   ctx.session.context = async () => []
   await register(ctx)
 
@@ -146,10 +150,63 @@ test("aborting the tool call itself stops the run", async () => {
     )
     .catch((error: Error) => error)
 
-  await created
+  await waiting
   controller.abort()
   const error = await running
   expect(error.message).toContain("stopped by the user")
+})
+
+test("a failing dispose still releases the run and removes the abort listener", async () => {
+  const { ctx, tools } = fakeCtx({ keepSessions: false })
+  let seq = 0
+  const live: Array<Record<string, any>> = []
+  ctx.session.create = async () => ({ id: "ses_1" })
+  ctx.session.prompt = async ({ sessionID, text }: { sessionID: string; text: string }) => {
+    const id = `msg_${++seq}`
+    live.push({ id, type: "user", text, time: { created: seq } })
+    live.push({
+      type: "assistant",
+      content: [{ type: "text", text: "done" }],
+      time: { created: seq, completed: seq },
+    })
+    return { id, sessionID, time: { created: seq } }
+  }
+  ctx.session.wait = async () => {}
+  ctx.session.context = async () => live
+  let removals = 0
+  ctx.session.remove = () => {
+    removals += 1
+    throw new Error("remove failed")
+  }
+  const events: string[] = []
+  const signal = {
+    aborted: false,
+    addEventListener: (type: string) => events.push(`add:${type}`),
+    removeEventListener: (type: string) => events.push(`remove:${type}`),
+  }
+  await register(ctx)
+
+  const runOnce = async () => {
+    const planned = await tool(tools, "workflow_plan").execute(
+      { plan: [{ id: "a", actor: "x" }], ask: false, name: "unit" },
+      context,
+    )
+    const token = /token: ([0-9a-f-]+)/.exec(planned.content)![1]
+    return tool(tools, "workflow").execute(
+      { token, script: 'await stage("a", "x"); report(1)', confirmed: true },
+      { ...context, signal },
+    )
+  }
+
+  const first = await runOnce()
+  expect(first.content).toContain("unit: ok in")
+  expect(removals).toBeGreaterThan(0)
+  expect(events).toContain("remove:abort")
+
+  // The dispose failure must not leave the session claimed as running.
+  const second = await runOnce()
+  expect(second.content).toContain("unit: ok in")
+  expect(events.filter((event) => event === "add:abort")).toHaveLength(2)
 })
 
 test("workflow_plan refuses to run until the user's model and concurrency are given", async () => {
@@ -241,6 +298,76 @@ test("a declared role is dropped when the user gave no per-role models", async (
   )
   expect(planned.content).toContain("a — 定框架")
   expect(planned.content).not.toContain("scope")
+})
+
+test("the plan shows which stages share an actor", async () => {
+  const { ctx, tools } = fakeCtx()
+  await register(ctx)
+  const planned = await tool(tools, "workflow_plan").execute(
+    { plan: [{ id: "a", actor: "reviewer" }, { id: "b", actor: "reviewer", deps: ["a"] }], ask: false },
+    context,
+  )
+  expect(planned.content).toContain("@reviewer")
+
+  const ask = await tool(tools, "workflow_plan")
+    .execute({ plan: [{ id: "a", actor: "reviewer" }] }, context)
+    .catch((caught: Error) => caught)
+  expect(ask.message).toContain("(actor @reviewer)")
+})
+
+test("a reused actor session is indexed once and mapped to the running stage", async () => {
+  const { ctx, tools, emitted } = fakeCtx()
+  const store = new Map<string, unknown>()
+  ctx.storage = {
+    get: async (key: string) => store.get(key),
+    set: async (key: string, value: unknown) => {
+      store.set(key, value)
+    },
+    remove: async (key: string) => {
+      store.delete(key)
+    },
+  }
+  let seq = 0
+  const live: Array<Record<string, any>> = []
+  ctx.session.create = async () => ({ id: "ses_shared" })
+  ctx.session.prompt = async ({ sessionID, text }: { sessionID: string; text: string }) => {
+    const id = `msg_${++seq}`
+    live.push({ id, type: "user", text, time: { created: seq } })
+    live.push({
+      type: "assistant",
+      content: [{ type: "text", text: `ok:${text}` }],
+      time: { created: seq, completed: seq },
+    })
+    return { id, sessionID, time: { created: seq } }
+  }
+  ctx.session.wait = async () => {}
+  ctx.session.context = async () => live
+  ctx.session.remove = async () => {}
+  await register(ctx)
+
+  const planned = await tool(tools, "workflow_plan").execute(
+    { plan: [{ id: "a", actor: "x" }, { id: "b", actor: "x", deps: ["a"] }], ask: false, name: "unit" },
+    context,
+  )
+  const token = /token: ([0-9a-f-]+)/.exec(planned.content)![1]
+  await tool(tools, "workflow").execute(
+    { token, script: 'await stage("a", "one"); await stage("b", "two"); report(1)', confirmed: true },
+    context,
+  )
+
+  // The second stage is reused, but its running snapshot must still point at
+  // the shared session so the panel can open it.
+  const running = emitted
+    .filter((entry) => entry.event === "progress")
+    .map((entry) => JSON.parse(entry.data.run))
+    .filter((run) => run.stages.find((stage: any) => stage.id === "b")?.status === "running")
+  expect(
+    running.some((run) => run.stages.find((stage: any) => stage.id === "b")?.sessionID === "ses_shared"),
+  ).toBe(true)
+
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  const index = (await ctx.storage.get("sessions/index")) as Array<{ sessionID: string }>
+  expect(index.filter((entry) => entry.sessionID === "ses_shared")).toHaveLength(1)
 })
 
 test("a role named after an Object method is not treated as configured", async () => {

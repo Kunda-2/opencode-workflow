@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { normalizeModel, parseRoles, type RunConfig } from "./ask"
 import { normalizeStages, renderChart, renderMermaid, renderStatus, type StageSpec, type StageState } from "./diagram"
-import { createHost } from "./host"
+import { createHost, type Host } from "./host"
 import { clearJournal, journalKey, loadJournal, saveJournal } from "./journal"
 import { pruneSessions, recordSession } from "./sessions"
 import { formatRun } from "./report"
@@ -25,9 +25,12 @@ Call it before you ask anything: it validates the plan and, without the user's m
 returns the plan overview (a box-and-arrow chart plus one line per stage). Show that overview to the
 user in a normal message — it scrolls — and keep it out of the question dialog.
 
-Pass the whole plan up front: plan is an array of { id, summary?, agent?, role?, model?, deps? }
+Pass the whole plan up front: plan is an array of { id, summary?, agent?, role?, model?, actor?, deps? }
 (deps list the stage ids a stage waits for). summary is one line in the user's language saying what
-that stage does and produces: the panel and the overview show it, so write it for every stage.
+that stage does and produces: the panel and the overview show it, so write it for every stage. actor
+is optional and only when stages should share one session (for example a reviewer that reads its own
+previous stage): stages naming the same actor run one at a time in one session and must use the same
+agent and model; role still selects the model. Omit actor for a fresh session per stage.
 
 Then ask exactly once with the question tool, in the user's language, a SHORT question that only asks
 for: (1) the default subagent model, (2) the max concurrency 1-16, (3) optional "role=provider/model"
@@ -43,7 +46,8 @@ with workflow({ token, script, confirmed: true }) when they said start.`
 const RUN_DESCRIPTION = `Run a confirmed workflow plan with a JavaScript script.
 
 The script body is an async function. The plan is already declared by workflow_plan; do not declare it again.
-- await stage(id, prompt, { model?, role?, agent? }) -> {sessionID, text, tokens, cost}
+- await stage(id, prompt, { model?, role?, agent?, actor? }) -> {sessionID, boundary, text, tokens, cost}
+  (actor is normally declared in the plan; stages sharing it reuse one session and run serially)
 - await parallel(items, fn, { concurrency }) -> results in input order
 - await pipeline(items, fn) -> results in input order, one at a time
 - await run(command, { cwd?, timeoutMs?, allowFailure? }) -> { code, stdout, stderr }
@@ -173,6 +177,7 @@ export async function register(ctx: any) {
       agent: stage.agent,
       role: stage.role,
       model: stage.model,
+      actor: stage.actor,
       deps: stage.deps,
       status: stage.status,
       cached: stage.cached,
@@ -204,7 +209,8 @@ export async function register(ctx: any) {
       "",
       ...stages.map((stage) => {
         const after = stage.deps?.length ? ` (after ${stage.deps.join(", ")})` : ""
-        return `- ${stage.id}${stage.summary ? ` — ${stage.summary}` : ""}${after}`
+        const actor = stage.actor ? ` (actor @${stage.actor})` : ""
+        return `- ${stage.id}${stage.summary ? ` — ${stage.summary}` : ""}${after}${actor}`
       }),
     ].join("\n")
 
@@ -228,6 +234,11 @@ export async function register(ctx: any) {
                 agent: { type: "string" },
                 role: { type: "string" },
                 model: { type: "string" },
+                actor: {
+                  type: "string",
+                  description:
+                    "Optional. Stages naming the same actor reuse one session, serially, and must keep the same agent/model; omit for a fresh session.",
+                },
                 deps: { type: "array", items: { type: "string" } },
               },
               required: ["id"],
@@ -374,6 +385,7 @@ export async function register(ctx: any) {
         // otherwise both pass the guard, and the second set/delete would leave
         // the first run unstoppable.
         running.set(context.sessionID, { controller, name })
+        let disposeHost: Host | undefined
         try {
           const runKey = journalKey({
             name,
@@ -424,6 +436,7 @@ export async function register(ctx: any) {
             },
             signal: controller.signal,
           })
+          disposeHost = host
 
           let stages: StageState[] = plan.stages.map((spec) => ({ ...spec, status: "pending" as const }))
           const startedAt = Date.now()
@@ -469,6 +482,7 @@ export async function register(ctx: any) {
             })
           } catch (error) {
             const stopped = controller.signal.aborted
+            controller.abort()
             emitProgress?.(snapshot(stopped ? "stopped" : "failed"))
             await persist("failed")
             if (stopped) {
@@ -501,6 +515,12 @@ export async function register(ctx: any) {
             }),
           }
         } finally {
+          try {
+            await disposeHost?.dispose()
+          } catch {
+            // Cleanup is best-effort: a failing dispose must not mask the run's
+            // result or leave the session claimed as running.
+          }
           running.delete(context.sessionID)
           context.signal?.removeEventListener("abort", forwardAbort)
         }

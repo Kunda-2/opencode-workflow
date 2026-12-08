@@ -117,6 +117,32 @@ test(
 )
 
 test(
+  "stages sharing an actor reuse one session and keep per-turn message boundaries",
+  async () => {
+    mock = startMockLLM()
+    const { code, output } = await runOpencode(mock.url, "actor run")
+
+    expect(code).toBe(0)
+    expect(output).toContain("e2e: ok in")
+    expect(output).toContain("WORKFLOW_FINISHED: ok")
+
+    const children = mock.requests.filter(isChildCall)
+    expect(children).toHaveLength(2)
+    // The second stage's request runs in the session the first stage opened, so
+    // it sees that earlier turn; a fresh session would not.
+    expect(JSON.stringify(children[1])).toContain("STAGE_TASK one")
+    expect(JSON.stringify(children[1])).toContain("STAGE_TASK two")
+
+    // The script checked both results carry distinct msg_ boundaries; the tool
+    // result with those ids reaches the parent.
+    const final = JSON.stringify(mock.requests.at(-1))
+    expect(final).toContain("msg_")
+    expect(final).toContain("boundaries")
+  },
+  120_000,
+)
+
+test(
   "parallel fan-out aggregates every stage into one report",
   async () => {
     mock = startMockLLM()

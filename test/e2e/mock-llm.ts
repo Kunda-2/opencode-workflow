@@ -46,7 +46,15 @@ export function startMockLLM(options: { failStageOnce?: boolean } = {}): MockLLM
       }
 
       const parallel = /parallel/i.test(userText)
-      const plan = parallel ? [{ id: "a" }, { id: "b" }] : [{ id: "a" }, { id: "b", deps: ["a"] }]
+      const sharedActor = /actor run/i.test(userText)
+      const plan = parallel
+        ? [{ id: "a" }, { id: "b" }]
+        : sharedActor
+          ? [
+              { id: "a", actor: "shared" },
+              { id: "b", actor: "shared", deps: ["a"] },
+            ]
+          : [{ id: "a" }, { id: "b", deps: ["a"] }]
       const script = parallel
         ? [
             'const out = await parallel(["a", "b"], (id) => stage(id, "STAGE_TASK " + id))',
@@ -55,7 +63,14 @@ export function startMockLLM(options: { failStageOnce?: boolean } = {}): MockLLM
         : [
             'const one = await stage("a", "STAGE_TASK one")',
             'const two = await stage("b", "STAGE_TASK two")',
-            "report({ texts: [one.text, two.text] })",
+            ...(sharedActor
+              ? [
+                  'if (one.sessionID !== two.sessionID) throw new Error("actor did not reuse one session")',
+                  'if (!one.boundary || !two.boundary) throw new Error("stage result has no message boundary")',
+                  'if (one.boundary === two.boundary) throw new Error("reused stages share one boundary")',
+                ]
+              : []),
+            "report({ texts: [one.text, two.text], sessions: [one.sessionID, two.sessionID], boundaries: [one.boundary, two.boundary] })",
           ].join("\n")
 
       const token = /token: ([0-9a-f-]+)/.exec(toolText)?.[1]

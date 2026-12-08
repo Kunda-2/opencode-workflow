@@ -57,7 +57,8 @@ Everything below is available inside it:
 
 | Call | Returns | Notes |
 | --- | --- | --- |
-| `await stage(id, prompt, { agent?, model?, role?, title?, keep? })` | `{ sessionID, agent, text, tokens, cost }` | Runs one declared stage: creates a real session, sends the prompt, waits for idle, returns the last assistant text. Dependencies must be finished first. |
+| `await stage(id, prompt, { agent?, model?, role?, actor?, title?, keep? })` | `{ sessionID, boundary, agent, text, tokens, cost }` | Runs one declared stage: creates a real session (or reuses its actor's), sends the prompt, waits for idle, returns the last assistant text. Dependencies must be finished first. `boundary` is the user message that opened this turn. |
+| `actor?` in a stage | — | Stages naming the same actor reuse one session within the run and run serially. Different actors, or no actor, get separate sessions. The actor's agent and resolved model must stay the same (a role still selects the model), and a timed-out or interrupted turn is not reused. |
 | `await agent(prompt, {...})` | same | Ad-hoc session not in the plan (no diagram entry, no progress row). |
 | `await parallel(items, fn, { concurrency })` | results in input order | Capped fan-out, default from the user's answer. A failure stops new items from starting. |
 | `await pipeline(items, fn)` | results in input order | One item at a time. |
@@ -130,7 +131,9 @@ report({
 ## Behaviour
 
 - Each stage/agent call is a **root session** at the caller's directory, not a child session: no
-  `<background-result>` wakeups, the workflow collects the result itself.
+  `<background-result>` wakeups, the workflow collects the result itself. A stage that declares an
+  `actor` shares that session with the other stages naming the same actor for this run only (no
+  cross-run continuation); results and usage are read from that turn's messages only.
 - Successful stage sessions are kept so the panel can open them. On each `workflow_plan`, the plugin
   prunes only the sessions it created: entries older than 3 days and outside the last 5 runs are
   removed. The allowlist lives in the plugin's `sessions/index`; user sessions and other plugins'
@@ -140,7 +143,9 @@ report({
   permission rules and approvals apply.
 - A failed run is resumable by default (`resume: false` disables it): stage results are journaled under
   the plan, script, model and concurrency, and a later attempt with the same plan and script skips the
-  stages that already finished (`↺ cached`). A finished run clears its journal.
+  stages that already finished (`↺ cached`). A finished run clears its journal. Sessions never carry
+  across runs, so a resumed stage that shares an `actor` with a cached stage starts a fresh session
+  without the cached stage's conversation.
 - The tool blocks until the workflow finishes. Long workflows hold the calling turn; progress is visible
   in the session while it runs.
 

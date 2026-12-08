@@ -57,9 +57,33 @@ test("a script that still calls plan() gets a clear error", () => {
   expect(() => stages.plan([{ id: "b" }])).toThrow("remove plan() from the script")
 })
 
+test("the plan's actor is forwarded and the turn boundary is kept on the stage", async () => {
+  const calls: Array<Record<string, unknown>> = []
+  const stages = createStages(
+    async (_prompt, options) => {
+      calls.push(options)
+      return { ...reply("ok"), boundary: "msg_9" }
+    },
+    () => {},
+    { initialPlan: [{ id: "a", actor: "reviewer" }] },
+  )
+
+  const result = await stages.stage("a", "go")
+  expect(calls[0].actor).toBe("reviewer")
+  expect(result.boundary).toBe("msg_9")
+  expect(stages.stages[0].boundary).toBe("msg_9")
+})
+
 test("a cached stage is not run and is marked as cached", async () => {
   let calls = 0
-  const stored = { sessionID: "ses_old", agent: "build", text: "from journal", tokens: { input: 7, output: 8 }, cost: 0.25 }
+  const stored = {
+    sessionID: "ses_old",
+    boundary: "msg_old",
+    agent: "build",
+    text: "from journal",
+    tokens: { input: 7, output: 8 },
+    cost: 0.25,
+  }
   const stages = createStages(
     async () => {
       calls += 1
@@ -73,7 +97,13 @@ test("a cached stage is not run and is marked as cached", async () => {
 
   expect(result.text).toBe("from journal")
   expect(calls).toBe(1)
-  expect(stages.stages[0]).toMatchObject({ status: "done", cached: true, tokens: { input: 7, output: 8 } })
+  expect(stages.stages[0]).toMatchObject({
+    status: "done",
+    cached: true,
+    sessionID: "ses_old",
+    boundary: "msg_old",
+    tokens: { input: 7, output: 8 },
+  })
   expect(stages.stages[1].cached).toBeUndefined()
 })
 

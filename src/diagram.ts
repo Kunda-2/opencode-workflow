@@ -5,6 +5,9 @@ export interface StageSpec {
   agent?: string
   role?: string
   model?: string
+  /** Stages that name the same actor share one session and run serially. Only
+   * an explicit actor opts in; role still selects the model. */
+  actor?: string
   deps?: string[]
 }
 
@@ -14,6 +17,8 @@ export interface StageState extends StageSpec {
   status: StageStatus
   cached?: boolean
   sessionID?: string
+  /** First message of this stage's turn in the (possibly reused) session. */
+  boundary?: string
   durationMs?: number
   tokens?: { input: number; output: number }
   cost?: number
@@ -56,7 +61,7 @@ function assertAcyclic(specs: StageSpec[]) {
 
 export function label(stage: StageSpec | StageState): string {
   const detail = stage.role ?? stage.model
-  const who = [stage.agent, detail].filter(Boolean).join(" · ")
+  const who = [stage.agent, detail, stage.actor ? `@${stage.actor}` : undefined].filter(Boolean).join(" · ")
   const head = who ? `${stage.id} (${who})` : stage.id
   return stage.summary ? `${head} — ${stage.summary}` : head
 }

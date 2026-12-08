@@ -5,6 +5,8 @@ export interface AgentOptions {
   agent?: string
   model?: string
   role?: string
+  /** Stages naming the same actor reuse one session within this run, serially. */
+  actor?: string
   title?: string
   keep?: boolean
   /** Internal: stage id, so the host can attribute the created session. It must
@@ -14,6 +16,8 @@ export interface AgentOptions {
 
 export interface AgentResult {
   sessionID: string
+  /** First message of this call's turn; older turns in a reused session are skipped. */
+  boundary?: string
   agent: string
   text: string
   tokens: { input: number; output: number }

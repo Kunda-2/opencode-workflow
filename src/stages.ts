@@ -59,6 +59,7 @@ export function createStages(
       current.tokens = previous.tokens
       current.cost = previous.cost
       current.sessionID = previous.sessionID
+      current.boundary = previous.boundary
       emit("stage", stages)
       return previous
     }
@@ -73,6 +74,7 @@ export function createStages(
         agent: options.agent ?? current.agent,
         model: options.model ?? current.model,
         role: options.role ?? current.role,
+        actor: options.actor ?? current.actor,
         title: options.title ?? `workflow: ${id}`,
       })
       current.status = "done"
@@ -80,6 +82,7 @@ export function createStages(
       current.tokens = result.tokens
       current.cost = result.cost
       current.sessionID = result.sessionID
+      current.boundary = result.boundary
       emit("stage", stages)
       onResult?.(id, result)
       return result

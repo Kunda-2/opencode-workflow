@@ -52,6 +52,14 @@ test("status lines carry the mark, timing and errors", () => {
   expect(status).toContain("error: boom")
 })
 
+test("a declared actor is shown so shared sessions are visible in the plan", () => {
+  const stages = normalizeStages([{ id: "a", agent: "build", actor: "reviewer" }]).map((spec) => ({
+    ...spec,
+    status: "pending" as const,
+  }))
+  expect(renderFlow(stages)).toBe("a (build · @reviewer)")
+})
+
 test("a stage summary is shown next to the stage in the flow and mermaid", () => {
   const stages = normalizeStages([{ id: "plan", agent: "build", summary: "列出调研维度" }]).map((spec) => ({
     ...spec,

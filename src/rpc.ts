@@ -61,6 +61,7 @@ export interface RunSnapshot {
     agent?: string
     role?: string
     model?: string
+    actor?: string
     deps?: string[]
     status: "pending" | "running" | "done" | "failed"
     cached?: boolean
